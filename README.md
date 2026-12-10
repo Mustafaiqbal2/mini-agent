@@ -88,7 +88,7 @@ The unit tests drive the real agent loop with a scripted stand-in for Claude. Ea
 
 ## Time spent
 
-About an hour from reading the assignment to pushing this repo.
+About 40 minutes from reading the assignment to pushing this repo, working with Claude Code.
 
 ## Challenges
 
