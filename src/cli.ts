@@ -122,6 +122,9 @@ function explain(error: unknown): string {
   if (error instanceof Anthropic.AuthenticationError) return "Claude rejected the credentials. Check ANTHROPIC_API_KEY.";
   if (error instanceof Anthropic.RateLimitError) return "Rate limited by the Claude API. Try again in a moment.";
   if (error instanceof Anthropic.APIError) return `Claude API error ${error.status ?? ""}: ${error.message}`;
+  if (error instanceof Error && /resolve authentication/i.test(error.message)) {
+    return "No Claude credentials found. Set ANTHROPIC_API_KEY, or run `ant auth login`.";
+  }
   return error instanceof Error ? error.message : String(error);
 }
 
