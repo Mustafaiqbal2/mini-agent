@@ -1,0 +1,135 @@
+import {execFileSync} from 'node:child_process';
+import {mkdir, writeFile} from 'node:fs/promises';
+import path from 'node:path';
+import type Anthropic from '@anthropic-ai/sdk';
+import {describe, expect, it} from 'vitest';
+import {discoverSkills} from '../src/skills.js';
+import {Toolbox, type ToolEvent} from '../src/tools.js';
+import {tempDir, writeSkill} from './helpers.js';
+
+async function setup() {
+	const root = await tempDir();
+	await writeFile(
+		path.join(root, 'notes.txt'),
+		Array.from({length: 10}, (_, i) => `line ${i + 1}`).join('\n'),
+	);
+	await writeSkill(root, '.skills/demo', 'name: demo\ndescription: A demo.');
+	await mkdir(path.join(root, '.skills/demo/examples'));
+	await writeFile(
+		path.join(root, '.skills/demo/examples/one.md'),
+		'Example.',
+	);
+	const {skills} = await discoverSkills(root, await tempDir());
+	const events: ToolEvent[] = [];
+	const toolbox = new Toolbox(root, skills, event => events.push(event));
+	let id = 0;
+	const call = async (name: string, input: unknown) => {
+		const block = {type: 'tool_use', id: `t${++id}`, name, input};
+		const result = await toolbox.run(block as Anthropic.ToolUseBlock);
+		return {text: String(result.content), error: result.is_error === true};
+	};
+	return {root, toolbox, events, call};
+}
+
+describe('read_file', () => {
+	it('numbers the lines and says how to read on', async () => {
+		const {call} = await setup();
+		const {text} = await call('read_file', {
+			file_path: 'notes.txt',
+			offset: 3,
+			limit: 2,
+		});
+		expect(text).toContain('     3\tline 3\n     4\tline 4\n');
+		expect(text).not.toContain('line 5');
+		expect(text).toContain('[Lines 3-4 of 10. Continue with offset=5.]');
+	});
+
+	it('activates a skill when the model reads its SKILL.md, once', async () => {
+		const {call, toolbox, events} = await setup();
+		const first = await call('read_file', {
+			file_path: '.skills/demo/SKILL.md',
+		});
+		expect(first.text).toContain('Do the thing.');
+		expect(first.text).toContain('[Skill "demo" is now active.');
+		expect(first.text).toContain('examples/one.md');
+		expect([...toolbox.active]).toEqual(['demo']);
+		expect(events.at(-1)).toMatchObject({kind: 'skill', target: 'demo'});
+
+		const again = await call('read_file', {
+			file_path: '.skills/demo/SKILL.md',
+		});
+		expect(again.text).toMatch(/has not changed since you read it/);
+		expect(events.at(-1)).toMatchObject({kind: 'read'});
+	});
+
+	it('suggests a close name when a file does not exist', async () => {
+		const {call} = await setup();
+		const result = await call('read_file', {file_path: 'note.txt'});
+		expect(result).toEqual({
+			error: true,
+			text: 'note.txt does not exist. Did you mean notes.txt?',
+		});
+	});
+
+	it('refuses files outside the project and files that may hold secrets', async () => {
+		const {call, root} = await setup();
+		await writeFile(path.join(root, '.env'), 'KEY=1');
+		await writeFile(path.join(root, '.env.example'), 'KEY=');
+		expect((await call('read_file', {file_path: '../x.txt'})).text).toMatch(
+			/outside the project/,
+		);
+		expect((await call('read_file', {file_path: '.env'})).text).toMatch(
+			/may hold secrets/,
+		);
+		expect(
+			(await call('read_file', {file_path: '.env.example'})).error,
+		).toBe(false);
+	});
+
+	it('turns input that does not match the schema into an INVALID_JSON error', async () => {
+		const {call} = await setup();
+		const result = await call('read_file', {path: 'notes.txt'});
+		expect(result.error).toBe(true);
+		expect(JSON.parse(result.text)).toHaveProperty('INVALID_JSON');
+	});
+});
+
+describe('read_directory', () => {
+	it('lists folders first, then files', async () => {
+		const {call} = await setup();
+		const {text} = await call('read_directory', {path: '.'});
+		expect(text).toBe('.: 1 folders, 1 files\n.skills/\nnotes.txt');
+	});
+});
+
+describe('git', () => {
+	it('runs read-only commands and refuses the rest', async () => {
+		const {call, root} = await setup();
+		const git = (...args: string[]) =>
+			execFileSync('git', ['-c', 'core.autocrlf=false', ...args], {
+				cwd: root,
+				stdio: 'pipe',
+			});
+		git('init', '-q');
+		git('add', '.');
+		git(
+			'-c',
+			'user.name=t',
+			'-c',
+			'user.email=t@t',
+			'commit',
+			'-qm',
+			'First commit',
+		);
+
+		expect((await call('git', {args: ['log', '--format=%s']})).text).toBe(
+			'First commit\n',
+		);
+		expect((await call('git', {args: ['push']})).text).toMatch(
+			/not allowed/,
+		);
+		expect(
+			(await call('git', {args: ['diff', '--output=x']})).text,
+		).toMatch(/not allowed/);
+	});
+});

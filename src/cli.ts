@@ -1,141 +1,242 @@
 #!/usr/bin/env node
-// mini-agent: ask a question about the project you're in. Skills come from .skills/ in that project.
+// mini-agent: a small coding agent for the terminal, on Claude Sonnet, that
+// implements Agent Skills. Run it in a project; its skills live in .skills/.
 
-import path from "node:path";
-import { createInterface } from "node:readline/promises";
-import { parseArgs } from "node:util";
-import Anthropic from "@anthropic-ai/sdk";
-import { Agent, DEFAULT_MODEL, type AgentEvent } from "./agent.js";
-import { discoverSkills, type SkillSet } from "./skills.js";
+import path from 'node:path';
+import {createInterface} from 'node:readline/promises';
+import {text} from 'node:stream/consumers';
+import Anthropic from '@anthropic-ai/sdk';
+import meowHelp from 'cli-meow-help';
+import meow from 'meow';
+import {Agent, DEFAULT_MODEL} from './agent.js';
+import {discoverSkills, type Skill, type SkillSet} from './skills.js';
+import * as ui from './ui.js';
 
-const HELP = `Usage: mini-agent [options] [prompt]
+const flags = {
+	print: {
+		type: 'string',
+		shortFlag: 'p',
+		desc: 'Ask one question, print the answer and exit',
+	},
+	model: {
+		type: 'string',
+		shortFlag: 'm',
+		default: process.env.MINI_AGENT_MODEL ?? DEFAULT_MODEL,
+		desc: `Claude model to use (default: ${DEFAULT_MODEL})`,
+	},
+	cwd: {
+		type: 'string',
+		shortFlag: 'C',
+		desc: 'Project folder to work in (default: the current folder)',
+	},
+	quiet: {
+		type: 'boolean',
+		shortFlag: 'q',
+		default: false,
+		desc: 'Print only the answer',
+	},
+	skills: {
+		type: 'boolean',
+		default: false,
+		desc: 'List the skills found and any problems with them, then exit',
+	},
+} as const;
 
-  mini-agent "I'm new to this project, what should I do?"   one question, then exit
-  mini-agent                                                 interactive session (/skills, /exit)
-
-Options:
-  -C, --cwd <dir>     project folder to work in (default: the current folder)
-  -m, --model <id>    Claude model (default: ${DEFAULT_MODEL}, or $MINI_AGENT_MODEL)
-      --skills        list the skills found and any problems with them, then exit
-  -q, --quiet         don't show what the agent is doing, only its answer
-  -h, --help          show this help
-
-Needs ANTHROPIC_API_KEY (or an \`ant auth login\` profile).`;
+const cli = meow(
+	meowHelp({
+		name: 'mini-agent',
+		desc: 'A small coding agent for your terminal, on Claude Sonnet, with Agent Skills.',
+		commands: {
+			'"<question>"': {desc: 'Ask one question and exit (same as -p)'},
+			'"/<skill> …"': {desc: 'Run a skill yourself, e.g. "/welcome-me"'},
+			'(none)': {desc: 'Start an interactive session'},
+		},
+		flags,
+		defaults: false,
+		header: undefined,
+		footer: [
+			'Examples:',
+			'  $ mini-agent "new to this project what should i do"',
+			'  $ mini-agent -p "write a changelog for the recent commits"',
+			'  $ mini-agent "/welcome-me"',
+		].join('\n'),
+	}),
+	{importMeta: import.meta, flags, description: false},
+);
 
 async function main(): Promise<number> {
-  const { values, positionals } = parseArgs({
-    allowPositionals: true,
-    options: {
-      cwd: { type: "string", short: "C" },
-      model: { type: "string", short: "m" },
-      skills: { type: "boolean" },
-      quiet: { type: "boolean", short: "q" },
-      help: { type: "boolean", short: "h" },
-    },
-  });
-  if (values.help) {
-    console.log(HELP);
-    return 0;
-  }
+	const root = path.resolve(cli.flags.cwd ?? process.cwd());
+	const found = await discoverSkills(root);
+	if (cli.flags.skills) {
+		ui.printSkills(found, root);
+		return 0;
+	}
 
-  const projectDir = path.resolve(values.cwd ?? process.cwd());
-  const found = await discoverSkills(projectDir);
-  if (values.skills) {
-    printSkills(found, projectDir);
-    return found.diagnostics.some((d) => d.level === "error") ? 1 : 0;
-  }
+	const question = (cli.flags.print ?? cli.input.join(' ')).trim();
+	if (!cli.flags.quiet) {
+		ui.banner({
+			version: cli.pkg.version ?? '',
+			model: cli.flags.model,
+			skills: found.skills.length,
+			root,
+			interactive: !question,
+		});
+		ui.diagnostics(found, root);
+	}
 
-  const trace = values.quiet ? () => {} : (line: string) => process.stderr.write(dim(`› ${line}`) + "\n");
-  for (const d of found.diagnostics) trace(`${d.level}: ${path.relative(projectDir, d.location)}: ${d.message}`);
-  trace(
-    found.skills.length
-      ? `${found.skills.length} skills available (descriptions only): ${found.skills.map((s) => s.name).join(", ")}`
-      : "no skills found",
-  );
+	let view: ui.RunView | undefined;
+	const agent = new Agent({
+		client: new Anthropic(),
+		root,
+		skills: found.skills,
+		model: cli.flags.model,
+		onEvent: event => view?.handle(event),
+	});
 
-  const anthropic = new Anthropic();
-  const agent = new Agent({
-    client: { create: (params) => anthropic.beta.messages.create(params) },
-    projectDir,
-    skills: found.skills,
-    model: values.model ?? process.env.MINI_AGENT_MODEL ?? DEFAULT_MODEL,
-    onEvent: (event) => trace(describe(event)),
-  });
+	/** One question, start to finish. Ctrl+C stops it without ending the session. */
+	const ask = async (input: string): Promise<boolean> => {
+		const {skill, prompt} = parseSkillCommand(input, found.skills);
+		const controller = new AbortController();
+		const stop = () => controller.abort();
+		process.on('SIGINT', stop);
+		view = new ui.RunView(cli.flags.quiet);
+		try {
+			await view.done(
+				await agent.run(prompt, {skill, signal: controller.signal}),
+			);
+			return true;
+		} catch (error) {
+			await view.fail(
+				controller.signal.aborted ? 'Stopped.' : explain(error),
+			);
+			return false;
+		} finally {
+			process.off('SIGINT', stop);
+			view = undefined;
+		}
+	};
 
-  const prompt = positionals.join(" ").trim();
-  if (prompt) {
-    console.log(await agent.ask(prompt));
-    trace(`skills loaded into context: ${agent.activatedSkills.join(", ") || "none"}`);
-    return 0;
-  }
-  return interactive(agent, found, projectDir);
+	if (question) return (await ask(question)) ? 0 : 1;
+	return session(agent, found, root, ask);
 }
 
-async function interactive(agent: Agent, found: SkillSet, projectDir: string): Promise<number> {
-  const rl = createInterface({ input: process.stdin, output: process.stdout });
-  console.log(`mini-agent in ${projectDir}. Ask anything; /skills lists skills, /exit quits.`);
-  try {
-    while (true) {
-      const line = (await rl.question("\n> ")).trim();
-      if (!line) continue;
-      if (line === "/exit" || line === "/quit") return 0;
-      if (line === "/skills") {
-        printSkills(found, projectDir);
-        console.log(`Loaded in this session: ${agent.activatedSkills.join(", ") || "none"}`);
-        continue;
-      }
-      try {
-        console.log(`\n${await agent.ask(line)}`);
-      } catch (error) {
-        console.error(explain(error));
-      }
-    }
-  } catch (error) {
-    // Ctrl+D / Ctrl+C close the prompt.
-    if ((error as { code?: string }).code === "ABORT_ERR") return 0;
-    throw error;
-  } finally {
-    rl.close();
-  }
+/** The interactive session: questions, /skills, /<skill>, /clear and /exit. */
+async function session(
+	agent: Agent,
+	found: SkillSet,
+	root: string,
+	ask: (input: string) => Promise<boolean>,
+): Promise<number> {
+	// Piped input (e.g. a script of questions) is read up front, one question per line.
+	const piped = process.stdin.isTTY
+		? undefined
+		: (await text(process.stdin)).split(/\r?\n/);
+	const history: string[] = [];
+	const commands = [
+		'/skills',
+		'/clear',
+		'/help',
+		'/exit',
+		...found.skills.map(s => `/${s.name}`),
+	];
+
+	while (true) {
+		const line = piped ? piped.shift() : await readLine(history, commands);
+		if (line === undefined) return 0;
+		const input = line.trim();
+		if (!input) continue;
+		if (piped) process.stderr.write(`${ui.prompt()}${input}\n`);
+
+		const [command] = input.split(/\s+/);
+		if (command === '/exit' || command === '/quit') return 0;
+		if (command === '/skills' || command === '/help') {
+			ui.printSkills(found, root, agent.activeSkills);
+			continue;
+		}
+		if (command === '/clear') {
+			agent.reset();
+			ui.note('Started a new conversation.');
+			continue;
+		}
+		if (
+			command!.startsWith('/') &&
+			!parseSkillCommand(input, found.skills).skill
+		) {
+			ui.error(
+				`There is no command or skill called ${command}. /skills lists the skills.`,
+			);
+			continue;
+		}
+		await ask(input);
+		process.stderr.write('\n');
+	}
 }
 
-function describe(event: AgentEvent): string {
-  switch (event.type) {
-    case "skill":
-      return `activated skill: ${event.name} (SKILL.md loaded into context)`;
-    case "tool":
-      return `${event.name}: ${event.summary}`;
-    case "note":
-      return event.text.replace(/\s+/g, " ");
-  }
+/** Reads one line, with history and Tab completion of /commands. Ctrl+C or Ctrl+D ends the session. */
+async function readLine(
+	history: string[],
+	commands: string[],
+): Promise<string | undefined> {
+	const rl = createInterface({
+		input: process.stdin,
+		output: process.stderr,
+		history: [...history],
+		completer: (line: string): [string[], string] => [
+			line.startsWith('/')
+				? commands.filter(c => c.startsWith(line))
+				: [],
+			line,
+		],
+	});
+	rl.on('SIGINT', () => rl.close());
+	try {
+		const line = await rl.question(ui.prompt());
+		if (line.trim()) history.unshift(line);
+		return line;
+	} catch {
+		return undefined;
+	} finally {
+		rl.close();
+	}
 }
 
-function printSkills({ skills, diagnostics }: SkillSet, projectDir: string): void {
-  if (skills.length === 0) console.log("No skills found (looked in .skills/, .agents/skills/ and ~/.agents/skills/).");
-  for (const skill of skills) {
-    console.log(`${skill.name}  (${skill.scope}: ${path.relative(projectDir, skill.location)})\n  ${skill.description}\n`);
-  }
-  for (const d of diagnostics) console.log(`${d.level}: ${d.location}: ${d.message}`);
+/** "/welcome-me what next?" runs that skill directly (user-explicit activation). */
+function parseSkillCommand(
+	input: string,
+	skills: Skill[],
+): {skill?: Skill; prompt: string} {
+	const match = /^\/(\S+)\s*([\s\S]*)$/.exec(input);
+	const skill = match && skills.find(s => s.name === match[1]);
+	return skill ? {skill, prompt: match[2]!.trim()} : {prompt: input};
 }
 
 function explain(error: unknown): string {
-  if (error instanceof Anthropic.AuthenticationError) return "Claude rejected the credentials. Check ANTHROPIC_API_KEY.";
-  if (error instanceof Anthropic.RateLimitError) return "Rate limited by the Claude API. Try again in a moment.";
-  if (error instanceof Anthropic.APIError) return `Claude API error ${error.status ?? ""}: ${error.message}`;
-  if (error instanceof Error && /resolve authentication/i.test(error.message)) {
-    return "No Claude credentials found. Set ANTHROPIC_API_KEY, or run `ant auth login`.";
-  }
-  return error instanceof Error ? error.message : String(error);
-}
-
-function dim(text: string): string {
-  return process.stderr.isTTY ? `\x1b[2m${text}\x1b[0m` : text;
+	if (error instanceof Anthropic.AuthenticationError) {
+		return 'Claude rejected the credentials. Check ANTHROPIC_API_KEY.';
+	}
+	if (error instanceof Anthropic.RateLimitError) {
+		return 'The Claude API is rate limiting these requests. Try again in a moment.';
+	}
+	if (error instanceof Anthropic.APIConnectionError) {
+		return 'Could not reach the Claude API. Check your connection.';
+	}
+	if (error instanceof Anthropic.APIError) {
+		const body = error.error as {error?: {message?: string}} | undefined;
+		return `Claude API error ${error.status ?? ''}: ${body?.error?.message ?? error.message}`;
+	}
+	const message = error instanceof Error ? error.message : String(error);
+	if (/authentication|api.?key/i.test(message)) {
+		return 'No Claude credentials found. Set ANTHROPIC_API_KEY, or run `ant auth login`.';
+	}
+	return message;
 }
 
 main().then(
-  (code) => process.exit(code),
-  (error) => {
-    console.error(explain(error));
-    process.exit(1);
-  },
+	code => {
+		process.exitCode = code;
+	},
+	error => {
+		ui.error(explain(error));
+		process.exitCode = 1;
+	},
 );

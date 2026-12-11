@@ -1,112 +1,231 @@
-// The agent loop: one conversation with Claude, tools run locally, skills loaded on demand.
+// The agent loop: stream Claude's reply, run the tools it asks for, send the
+// results back, and repeat until it answers.
 
-import type Anthropic from "@anthropic-ai/sdk";
-import { skillCatalog, type Skill } from "./skills.js";
-import { Toolbox, type ToolEvent } from "./tools.js";
+import Anthropic from '@anthropic-ai/sdk';
+import {skillCatalog, type Skill} from './skills.js';
+import {Toolbox, toolDefinitions, type ToolEvent} from './tools.js';
 
-export const DEFAULT_MODEL = "claude-sonnet-5-5";
-const MAX_TOOL_ROUNDS = 25;
+export const DEFAULT_MODEL = 'claude-sonnet-5-5';
+const MAX_TURNS = 30;
 
-type CreateParams = Anthropic.Beta.MessageCreateParamsNonStreaming;
-type Message = Anthropic.Beta.BetaMessage;
+export type AgentEvent =
+	| {type: 'request'}
+	| {type: 'thinking'}
+	| {type: 'text'; delta: string}
+	/** Text Claude wrote before it called tools. It is progress, not the answer. */
+	| {type: 'narration'; text: string}
+	| {type: 'retry'}
+	| ToolEvent;
 
-/** The one call the agent makes. The CLI passes the Anthropic SDK; tests pass a scripted fake. */
-export interface ModelClient {
-  create(params: CreateParams): Promise<Message>;
-}
+export type Usage = {input: number; output: number};
 
-export type AgentEvent = ToolEvent | { type: "note"; text: string };
+export type RunResult = {
+	answer: string;
+	stopReason: Anthropic.StopReason | null;
+	usage: Usage;
+	toolCalls: number;
+};
 
-export interface AgentOptions {
-  client: ModelClient;
-  projectDir: string;
-  skills: Skill[];
-  model?: string;
-  onEvent?: (event: AgentEvent) => void;
-}
+export type AgentOptions = {
+	client: Anthropic;
+	root: string;
+	skills: Skill[];
+	model: string;
+	onEvent: (event: AgentEvent) => void;
+};
 
 export class Agent {
-  private readonly messages: Anthropic.Beta.BetaMessageParam[] = [];
-  private readonly toolbox: Toolbox;
-  private readonly system: string;
-  private readonly model: string;
+	private messages: Anthropic.MessageParam[] = [];
+	private readonly system: Anthropic.TextBlockParam[];
+	private readonly toolbox: Toolbox;
 
-  constructor(private readonly options: AgentOptions) {
-    this.model = options.model ?? DEFAULT_MODEL;
-    this.toolbox = new Toolbox(options.projectDir, options.skills, options.onEvent);
-    this.system = systemPrompt(options.projectDir, options.skills);
-  }
+	constructor(private readonly options: AgentOptions) {
+		this.toolbox = new Toolbox(
+			options.root,
+			options.skills,
+			options.onEvent,
+		);
+		// The system prompt never changes, so it is cached once and reused on every turn.
+		this.system = [
+			{
+				type: 'text',
+				text: systemPrompt(options.root, options.skills),
+				cache_control: {type: 'ephemeral'},
+			},
+		];
+	}
 
-  /** Names of the skills loaded into the context so far. */
-  get activatedSkills(): string[] {
-    return [...this.toolbox.activated];
-  }
+	/** Skills whose instructions are in the conversation. */
+	get activeSkills(): string[] {
+		return [...this.toolbox.active];
+	}
 
-  /** Sends one user message and runs tools until Claude answers. Returns the final answer's text. */
-  async ask(prompt: string): Promise<string> {
-    this.messages.push({ role: "user", content: prompt });
+	/** Starts a new conversation. */
+	reset(): void {
+		this.messages = [];
+		this.toolbox.reset();
+	}
 
-    for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
-      const response = await this.options.client.create({
-        model: this.model,
-        max_tokens: 16_000,
-        system: this.system,
-        tools: this.toolbox.definitions,
-        messages: this.messages,
-        output_config: { effort: "medium" },
-        // If a safety classifier declines a request, the API retries it on a fallback model.
-        betas: ["server-side-fallback-2026-07-01"],
-        fallbacks: "default",
-      });
-      // History is append-only: the response goes back exactly as it came (thinking blocks included).
-      this.messages.push({ role: "assistant", content: response.content });
-      const text = textOf(response);
+	/**
+	 * Sends one user message and runs tools until Claude answers. With `skill`, the
+	 * user picked the skill themselves (/name), so its instructions go in with the message.
+	 * If the run fails, the conversation goes back to how it was before it.
+	 */
+	async run(
+		prompt: string,
+		{skill, signal}: {skill?: Skill; signal?: AbortSignal} = {},
+	): Promise<RunResult> {
+		const length = this.messages.length;
+		const restore = this.toolbox.snapshot();
+		try {
+			const content = skill
+				? `${await this.toolbox.loadSkill(skill)}\n\n${prompt || `Use the ${skill.name} skill.`}`
+				: prompt;
+			this.messages.push({role: 'user', content});
+			const result = await this.loop(signal);
+			// A refusal can cut a tool call off mid-way, so it is not kept in the conversation.
+			if (result.stopReason === 'refusal') {
+				this.messages.length = length;
+				restore();
+			}
+			return result;
+		} catch (error) {
+			this.messages.length = length;
+			restore();
+			throw error;
+		}
+	}
 
-      switch (response.stop_reason) {
-        case "tool_use": {
-          // Text written between tool calls is progress, not the answer: report it separately.
-          if (text) this.options.onEvent?.({ type: "note", text });
-          const calls = response.content.filter((b): b is Anthropic.Beta.BetaToolUseBlock => b.type === "tool_use");
-          const results = await Promise.all(calls.map((call) => this.toolbox.run(call)));
-          this.messages.push({ role: "user", content: results });
-          continue;
-        }
-        case "pause_turn":
-          continue;
-        case "refusal":
-          return text || "Claude declined to answer this request.";
-        case "max_tokens":
-          return `${text}\n\n[The answer hit the length limit and was cut off.]`;
-        default:
-          return text;
-      }
-    }
-    throw new Error(`Stopped after ${MAX_TOOL_ROUNDS} rounds of tool calls without an answer.`);
-  }
+	private async loop(signal?: AbortSignal): Promise<RunResult> {
+		const usage: Usage = {input: 0, output: 0};
+		let toolCalls = 0;
+
+		for (let turn = 0; turn < MAX_TURNS; turn++) {
+			const message = await this.stream(signal);
+			usage.input +=
+				message.usage.input_tokens +
+				(message.usage.cache_read_input_tokens ?? 0) +
+				(message.usage.cache_creation_input_tokens ?? 0);
+			usage.output += message.usage.output_tokens;
+
+			// The reply goes back exactly as it came, thinking blocks included.
+			this.messages.push({role: 'assistant', content: message.content});
+			const text = textOf(message);
+			const calls = message.content.filter(
+				(block): block is Anthropic.ToolUseBlock =>
+					block.type === 'tool_use',
+			);
+
+			if (message.stop_reason === 'pause_turn') continue;
+			if (message.stop_reason === 'max_tokens' && calls.length > 0) {
+				throw new Error(
+					'Claude ran out of output tokens in the middle of a tool call.',
+				);
+			}
+			if (message.stop_reason !== 'tool_use' || calls.length === 0) {
+				return {
+					answer: finalAnswer(text, message.stop_reason),
+					stopReason: message.stop_reason,
+					usage,
+					toolCalls,
+				};
+			}
+
+			if (text) this.options.onEvent({type: 'narration', text});
+			toolCalls += calls.length;
+			// The tools are fast and read-only, so they run one by one, in the order Claude asked.
+			const results: Anthropic.ToolResultBlockParam[] = [];
+			for (const call of calls)
+				results.push(await this.toolbox.run(call));
+			// All results of one turn go back together, in one user message.
+			this.messages.push({role: 'user', content: results});
+		}
+		throw new Error(
+			`Claude was still calling tools after ${MAX_TURNS} turns.`,
+		);
+	}
+
+	/** One request, streamed so the UI can show Claude thinking and writing as it happens. */
+	private async stream(signal?: AbortSignal): Promise<Anthropic.Message> {
+		for (let attempt = 0; ; attempt++) {
+			this.options.onEvent({type: 'request'});
+			const stream = this.options.client.messages.stream(
+				{
+					model: this.options.model,
+					max_tokens: 32_000,
+					system: this.system,
+					tools: toolDefinitions,
+					messages: this.messages,
+					output_config: {effort: 'medium'},
+					// Caches the growing conversation too, so each turn re-reads it cheaply.
+					cache_control: {type: 'ephemeral'},
+				},
+				{signal},
+			);
+			stream.on('streamEvent', event => {
+				if (
+					event.type === 'content_block_start' &&
+					event.content_block.type === 'thinking'
+				) {
+					this.options.onEvent({type: 'thinking'});
+				}
+			});
+			stream.on('text', delta =>
+				this.options.onEvent({type: 'text', delta}),
+			);
+
+			try {
+				return await stream.finalMessage();
+			} catch (error) {
+				// A tool input the SDK could not parse, or a dropped stream: send the turn again,
+				// twice at most. API errors (auth, rate limits, Ctrl+C) go to the caller.
+				if (
+					error instanceof Anthropic.APIError ||
+					signal?.aborted ||
+					attempt >= 2
+				)
+					throw error;
+				this.options.onEvent({type: 'retry'});
+			}
+		}
+	}
 }
 
-function textOf(message: Message): string {
-  return message.content
-    .filter((b): b is Anthropic.Beta.BetaTextBlock => b.type === "text")
-    .map((b) => b.text)
-    .join("")
-    .trim();
+function textOf(message: Anthropic.Message): string {
+	return message.content
+		.filter((block): block is Anthropic.TextBlock => block.type === 'text')
+		.map(block => block.text)
+		.join('')
+		.trim();
 }
 
-export function systemPrompt(projectDir: string, skills: Skill[]): string {
-  const base = `You are mini-agent, a small coding agent running in the user's terminal, in the project at ${projectDir}.
+function finalAnswer(
+	text: string,
+	stopReason: Anthropic.StopReason | null,
+): string {
+	if (stopReason === 'refusal')
+		return text || 'Claude declined to answer this request.';
+	if (stopReason === 'max_tokens')
+		return `${text}\n\n[The answer hit the output limit and was cut off.]`;
+	return text;
+}
 
-You can look around the project with list_files, read_file and read-only git commands. You can't edit files or run other commands; when a task needs that, say exactly what the user should run or change.
+export function systemPrompt(root: string, skills: Skill[]): string {
+	const base = `You are mini-agent, a small coding agent that runs in the user's terminal. You are working in the project at ${root}.
 
-Use your tools to find what you need before you answer. The user only sees your final message, so put the whole answer there, in plain Markdown, short and concrete. Don't invent commands, files or facts the project doesn't show.`;
+You have three read-only tools: read_directory, read_file and git. You cannot edit files or run other commands. When a task needs that, tell the user exactly what to run or change.
 
-  if (skills.length === 0) return base;
+Look before you answer. Use the tools to learn what you need, and never invent files, commands or facts that the project does not show. Call tools without commentary: the user sees only your final message, so put the whole answer there, in short, concrete Markdown.`;
 
-  return `${base}
+	if (skills.length === 0) return base;
+
+	return `${base}
 
 # Skills
 
-The following skills provide specialized instructions for specific tasks. When a task matches a skill's description, call the activate_skill tool with the skill's name to load its full instructions, before you start on the task. Don't activate a skill the task doesn't call for. Once a skill is loaded, follow its instructions exactly, including any wording or format it requires for your answer. When a skill references relative paths, resolve them against the skill's directory and use absolute paths in tool calls.
+Skills are folders of instructions for specific tasks. The catalog below gives each skill's name, a description of when to use it, and the location of its SKILL.md.
 
-${skillCatalog(skills)}`;
+When the user's request matches a skill's description, read that skill's SKILL.md with read_file before you do anything else. Then follow its instructions exactly, including any wording or format it requires in your answer. Paths in a skill are relative to the skill's folder. Read the skill's other files only when its instructions point you to them. Do not read a skill that the request does not call for.
+
+${skillCatalog(skills, root)}`;
 }

@@ -1,33 +1,43 @@
 {
-  "name": "mini-agent",
-  "version": "1.0.0",
-  "description": "A mini coding agent CLI that implements the Agent Skills spec, powered by Claude Sonnet.",
-  "type": "module",
-  "bin": {
-    "mini-agent": "dist/cli.js"
-  },
-  "files": [
-    "dist"
-  ],
-  "scripts": {
-    "build": "tsc",
-    "prepare": "tsc",
-    "start": "node dist/cli.js",
-    "test": "vitest run",
-    "typecheck": "tsc --noEmit -p tsconfig.test.json",
-    "live-check": "node dist/live-check.js"
-  },
-  "engines": {
-    "node": ">=22.12"
-  },
-  "license": "MIT",
-  "dependencies": {
-    "@anthropic-ai/sdk": "^1.20.0",
-    "yaml": "^2.9.1"
-  },
-  "devDependencies": {
-    "@types/node": "^26.6.12",
-    "typescript": "^7.0.2",
-    "vitest": "^5.1.2"
-  }
+	"name": "mini-agent",
+	"version": "2.0.0",
+	"description": "A small coding agent for your terminal, on Claude Sonnet, with Agent Skills.",
+	"type": "module",
+	"bin": {
+		"mini-agent": "dist/cli.js"
+	},
+	"files": [
+		"dist"
+	],
+	"scripts": {
+		"build": "tsc",
+		"prepare": "tsc",
+		"start": "node dist/cli.js",
+		"test": "vitest run",
+		"typecheck": "tsc --noEmit -p tsconfig.test.json",
+		"format": "prettier --write src test"
+	},
+	"engines": {
+		"node": ">=22.12"
+	},
+	"license": "MIT",
+	"dependencies": {
+		"@anthropic-ai/sdk": "^1.20.0",
+		"chalk": "^6.0.1",
+		"cli-meow-help": "^4.0.0",
+		"cli-spinners": "^3.4.0",
+		"fastest-levenshtein": "^1.0.16",
+		"figures": "^6.1.0",
+		"log-update": "^8.0.0",
+		"meow": "^14.1.0",
+		"wrap-ansi": "^10.0.2",
+		"yaml": "^2.9.1",
+		"zod": "^4.6.7"
+	},
+	"devDependencies": {
+		"@types/node": "^26.6.12",
+		"prettier": "^3.10.2",
+		"typescript": "^7.0.2",
+		"vitest": "^5.1.2"
+	}
 }

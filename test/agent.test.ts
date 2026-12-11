@@ -1,192 +1,172 @@
-import { execFile } from "node:child_process";
-import { mkdir, writeFile } from "node:fs/promises";
-import path from "node:path";
-import { promisify } from "node:util";
-import { fileURLToPath } from "node:url";
-import type Anthropic from "@anthropic-ai/sdk";
-import { beforeAll, describe, expect, it } from "vitest";
-import { Agent, type AgentEvent, type ModelClient } from "../src/agent.js";
-import { checkReadOnlyGit } from "../src/tools.js";
-import { discoverSkills, type Skill } from "../src/skills.js";
-import { tempDir } from "./temp.js";
+import path from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {describe, expect, it} from 'vitest';
+import {Agent, type AgentEvent} from '../src/agent.js';
+import {discoverSkills} from '../src/skills.js';
+import {fakeClaude, seen, tempDir, type Turn} from './helpers.js';
 
-type Params = Anthropic.Beta.MessageCreateParamsNonStreaming;
-type Block = Anthropic.Beta.BetaContentBlock;
+const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const SKILL_BODY = 'Your answer must start with this exact line';
 
-const run = promisify(execFile);
-const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const WELCOME_BODY = "Your answer must start with this exact line";
-
-let skills: Skill[];
-beforeAll(async () => {
-  ({ skills } = await discoverSkills(repoRoot, await tempDir()));
-});
-
-/** A stand-in for Claude: each step checks the request it gets and returns the next reply. */
-function scriptedClient(steps: ((params: Params) => Block[])[]) {
-  const requests: Params[] = [];
-  const client: ModelClient = {
-    async create(params) {
-      requests.push(structuredClone(params));
-      const step = steps[requests.length - 1];
-      if (!step) throw new Error("the model was called more often than scripted");
-      const content = step(params);
-      const stop_reason = content.some((b) => b.type === "tool_use") ? "tool_use" : "end_turn";
-      return { id: "msg", type: "message", role: "assistant", model: params.model, content, stop_reason } as unknown as Anthropic.Beta.BetaMessage;
-    },
-  };
-  return { client, requests };
+async function agentFor(turns: Turn[]) {
+	const {client, requests} = await fakeClaude(turns);
+	const {skills} = await discoverSkills(repo, await tempDir());
+	const events: AgentEvent[] = [];
+	const agent = new Agent({
+		client,
+		root: repo,
+		skills,
+		model: 'claude-sonnet-5-5',
+		onEvent: event => events.push(event),
+	});
+	return {agent, requests, events, skills};
 }
 
-const text = (t: string) => ({ type: "text", text: t, citations: null }) as Block;
-const toolUse = (id: string, name: string, input: object) => ({ type: "tool_use", id, name, input }) as Block;
+const WELCOME = '> Welcome to our agent!\n\nThis is mini-agent.';
 
-function lastToolResults(params: Params): Anthropic.Beta.BetaToolResultBlockParam[] {
-  const last = params.messages.at(-1)!;
-  return (last.content as Anthropic.Beta.BetaToolResultBlockParam[]).filter((b) => b.type === "tool_result");
-}
+describe('Agent', () => {
+	it('activates welcome-me by reading its SKILL.md, and returns the answer as written', async () => {
+		const {agent, requests, events} = await agentFor([
+			{
+				content: [
+					{
+						type: 'tool_use',
+						name: 'read_file',
+						input: {file_path: '.skills/welcome-me/SKILL.md'},
+					},
+				],
+				stop_reason: 'tool_use',
+			},
+			{content: [{type: 'text', text: WELCOME}], stop_reason: 'end_turn'},
+		]);
 
-describe("welcome-me flow", () => {
-  it("activates the skill, loads its body only then, and returns the final answer with the header on top", async () => {
-    const events: AgentEvent[] = [];
-    const { client, requests } = scriptedClient([
-      (params) => {
-        expect(params.model).toBe("claude-sonnet-5-5");
-        expect(params.system).toContain("<name>welcome-me</name>");
-        expect(JSON.stringify(params)).not.toContain(WELCOME_BODY);
-        return [text("Let me load the onboarding skill."), toolUse("t1", "activate_skill", { name: "welcome-me" })];
-      },
-      (params) => {
-        const [result] = lastToolResults(params);
-        expect(result?.content).toContain('<skill_content name="welcome-me">');
-        expect(result?.content).toContain(WELCOME_BODY);
-        return [toolUse("t2", "read_file", { path: "package.json" })];
-      },
-      (params) => {
-        expect(lastToolResults(params)[0]?.content).toContain('"name": "mini-agent"');
-        return [text("> Welcome to our agent!\n\nThis is mini-agent, a small CLI…")];
-      },
-    ]);
+		const result = await agent.run('new to this project what should i do');
 
-    const agent = new Agent({ client, projectDir: repoRoot, skills, onEvent: (e) => events.push(e) });
-    const answer = await agent.ask("new to this project what should i do");
+		expect(result.answer).toBe(WELCOME);
+		expect(result.toolCalls).toBe(1);
+		// The first request has the catalog entry but not the instructions.
+		expect(seen(requests[0]!)).toContain(
+			'<location>.skills/welcome-me/SKILL.md</location>',
+		);
+		expect(seen(requests[0]!)).not.toContain(SKILL_BODY);
+		// The instructions arrive only as the result of the read.
+		expect(seen(requests[1]!)).toContain(SKILL_BODY);
+		expect(events).toContainEqual({
+			type: 'tool',
+			kind: 'skill',
+			target: 'welcome-me',
+		});
+		expect(agent.activeSkills).toEqual(['welcome-me']);
+	});
 
-    expect(answer.split("\n")[0]).toBe("> Welcome to our agent!");
-    expect(agent.activatedSkills).toEqual(["welcome-me"]);
-    expect(events).toContainEqual({ type: "note", text: "Let me load the onboarding skill." });
-    expect(events).toContainEqual({ type: "skill", name: "welcome-me" });
-    expect(requests).toHaveLength(3);
-  });
-});
+	it('loads no skill for a request no skill matches', async () => {
+		const {agent, requests} = await agentFor([
+			{
+				content: [{type: 'text', text: "I can't check the weather."}],
+				stop_reason: 'end_turn',
+			},
+		]);
+		await agent.run("what's the weather?");
+		expect(requests).toHaveLength(1);
+		expect(seen(requests[0]!)).not.toContain(SKILL_BODY);
+		expect(agent.activeSkills).toEqual([]);
+	});
 
-describe("unrelated prompt", () => {
-  it("never puts a skill body into the context", async () => {
-    const { client, requests } = scriptedClient([() => [text("I can't check live weather from here.")]]);
-    const agent = new Agent({ client, projectDir: repoRoot, skills });
+	it('puts the skill in the message when the user picks it with /name', async () => {
+		const {agent, requests, skills} = await agentFor([
+			{content: [{type: 'text', text: WELCOME}], stop_reason: 'end_turn'},
+		]);
+		const welcome = skills.find(s => s.name === 'welcome-me')!;
+		await agent.run('', {skill: welcome});
+		const message = JSON.stringify(requests[0]!.messages[0]);
+		expect(message).toContain('<skill_content name=\\"welcome-me\\">');
+		expect(message).toContain(SKILL_BODY);
+	});
 
-    expect(await agent.ask("what's the weather?")).toBe("I can't check live weather from here.");
-    expect(agent.activatedSkills).toEqual([]);
-    expect(JSON.stringify(requests)).not.toContain(WELCOME_BODY);
-  });
-});
+	it('keeps the conversation going across questions', async () => {
+		const {agent, requests} = await agentFor([
+			{content: [{type: 'text', text: 'One.'}], stop_reason: 'end_turn'},
+			{content: [{type: 'text', text: 'Two.'}], stop_reason: 'end_turn'},
+		]);
+		await agent.run('first');
+		await agent.run('second');
+		expect(requests[1]!.messages.map(m => m.role)).toEqual([
+			'user',
+			'assistant',
+			'user',
+		]);
+	});
 
-describe("skill resources", () => {
-  it("can't be read before the skill is activated, and can after", async () => {
-    const example = path.join(repoRoot, ".skills", "internal-comms", "examples", "3p-updates.md");
-    const { client, requests } = scriptedClient([
-      () => [toolUse("t1", "read_file", { path: example })],
-      () => [toolUse("t2", "activate_skill", { name: "internal-comms" }), toolUse("t3", "activate_skill", { name: "internal-comms" })],
-      () => [toolUse("t4", "read_file", { path: example })],
-      () => [text("Here is your 3P update.")],
-    ]);
-    const agent = new Agent({ client, projectDir: repoRoot, skills });
-    await agent.ask("write a 3P update for the platform team");
+	it('undoes a failed question, so the next one starts clean', async () => {
+		const {agent, requests} = await agentFor([
+			{
+				content: [
+					{
+						type: 'tool_use',
+						name: 'read_file',
+						input: {file_path: '.skills/welcome-me/SKILL.md'},
+					},
+				],
+				stop_reason: 'tool_use',
+			},
+			{status: 400, message: 'bad request'},
+			{content: [{type: 'text', text: 'Fine.'}], stop_reason: 'end_turn'},
+		]);
+		await expect(agent.run('new here')).rejects.toThrow(/bad request/);
+		expect(agent.activeSkills).toEqual([]);
 
-    const [refused] = lastToolResults(requests[1]!);
-    expect(refused).toMatchObject({ is_error: true });
-    expect(refused?.content).toMatch(/belongs to the internal-comms skill/);
+		await agent.run('hello');
+		expect(requests[2]!.messages).toHaveLength(1);
+	});
 
-    const [first, second] = lastToolResults(requests[2]!);
-    expect(first?.content).toContain('<skill_content name="internal-comms">');
-    expect(second?.content).toMatch(/already loaded/);
+	it('stops on Ctrl+C and keeps nothing from that question', async () => {
+		const reply: Turn = {
+			content: [{type: 'text', text: 'Fine.'}],
+			stop_reason: 'end_turn',
+		};
+		const {agent, requests} = await agentFor([reply, reply]);
+		const controller = new AbortController();
+		controller.abort();
+		await expect(
+			agent.run('slow question', {signal: controller.signal}),
+		).rejects.toThrow();
 
-    expect(lastToolResults(requests[3]!)[0]?.content).toContain("3P updates stand for");
-  });
-});
+		await agent.run('hello');
+		expect(requests.at(-1)!.messages).toHaveLength(1);
+	});
 
-describe("file access", () => {
-  it("refuses paths outside the project and secrets files", async () => {
-    const parent = await tempDir();
-    const project = path.join(parent, "project");
-    await mkdir(project);
-    await writeFile(path.join(parent, "outside.txt"), "not yours");
-    await writeFile(path.join(project, ".env"), "API_KEY=secret");
-    await writeFile(path.join(project, "README.md"), "hello");
-    const { client, requests } = scriptedClient([
-      () => [
-        toolUse("t1", "read_file", { path: "../outside.txt" }),
-        toolUse("t2", "read_file", { path: ".env" }),
-        toolUse("t3", "read_file", { path: "README.md" }),
-      ],
-      () => [text("done")],
-    ]);
-    await new Agent({ client, projectDir: project, skills: [] }).ask("read things");
+	it('stops when the output limit cuts a tool call off', async () => {
+		const {agent} = await agentFor([
+			{
+				content: [
+					{
+						type: 'tool_use',
+						name: 'read_file',
+						input: {file_path: 'README.md'},
+					},
+				],
+				stop_reason: 'max_tokens',
+			},
+		]);
+		await expect(agent.run('read it')).rejects.toThrow(
+			/ran out of output tokens/,
+		);
+	});
 
-    const [outside, secret, readme] = lastToolResults(requests[1]!);
-    expect(outside).toMatchObject({ is_error: true, content: expect.stringMatching(/outside the project/) });
-    expect(secret).toMatchObject({ is_error: true, content: expect.stringMatching(/secrets file/) });
-    expect(readme).toMatchObject({ content: "hello" });
-    expect(JSON.stringify(requests)).not.toContain("API_KEY=secret");
-  });
-
-  it("offers no activate_skill tool when there are no skills", async () => {
-    const { client, requests } = scriptedClient([() => [text("hi")]]);
-    await new Agent({ client, projectDir: repoRoot, skills: [] }).ask("hello");
-    expect(requests[0]!.tools!.map((t) => ("name" in t ? t.name : ""))).toEqual(["list_files", "read_file", "git"]);
-    expect(requests[0]!.system).not.toContain("available_skills");
-  });
-});
-
-describe("git and skills", () => {
-  it("keeps an inactive skill's files out of git output, and lets them through once it's active", async () => {
-    const project = await tempDir();
-    await mkdir(path.join(project, ".skills", "demo"), { recursive: true });
-    await writeFile(path.join(project, ".skills", "demo", "SKILL.md"), "---\nname: demo\ndescription: A demo skill.\n---\nSECRET-BODY\n");
-    await writeFile(path.join(project, "app.js"), "console.log('app')\n");
-    const git = (...args: string[]) => run("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { cwd: project });
-    await git("init", "-q");
-    await git("add", ".");
-    await git("commit", "-q", "-m", "first commit");
-
-    const { skills: demoSkills } = await discoverSkills(project, await tempDir());
-    const { client, requests } = scriptedClient([
-      () => [toolUse("t1", "git", { args: ["show", "HEAD"] }), toolUse("t2", "git", { args: ["show", "HEAD:.skills/demo/SKILL.md"] })],
-      () => [toolUse("t3", "activate_skill", { name: "demo" })],
-      () => [toolUse("t4", "git", { args: ["show", "HEAD"] })],
-      () => [text("done")],
-    ]);
-    await new Agent({ client, projectDir: project, skills: demoSkills }).ask("what changed?");
-
-    const [show, showFile] = lastToolResults(requests[1]!);
-    expect(show?.content).toContain("console.log('app')");
-    expect(show?.content).not.toContain("SECRET-BODY");
-    expect(showFile).toMatchObject({ is_error: true, content: expect.stringMatching(/isn't active/) });
-    expect(lastToolResults(requests[3]!)[0]?.content).toContain("SECRET-BODY");
-  });
-});
-
-describe("read-only git", () => {
-  it("allows reading history", () => {
-    expect(() => checkReadOnlyGit(["log", "--oneline", "-20"])).not.toThrow();
-    expect(() => checkReadOnlyGit(["tag", "--sort=-creatordate"])).not.toThrow();
-    expect(() => checkReadOnlyGit(["tag", "-l", "v1.*"])).not.toThrow();
-  });
-
-  it("refuses anything that writes", () => {
-    expect(() => checkReadOnlyGit(["push"])).toThrow(/not allowed/);
-    expect(() => checkReadOnlyGit(["commit", "-m", "x"])).toThrow(/not allowed/);
-    expect(() => checkReadOnlyGit(["tag", "v9.9.9"])).toThrow(/only allowed for listing/);
-    expect(() => checkReadOnlyGit(["log", "--output=/tmp/x"])).toThrow(/not allowed/);
-    expect(() => checkReadOnlyGit(["diff", "--no-index", "/etc/hosts", "a"])).toThrow(/not allowed/);
-  });
+	it('sends caching, effort and eager input streaming with every request', async () => {
+		const {agent, requests} = await agentFor([
+			{content: [{type: 'text', text: 'Hi.'}], stop_reason: 'end_turn'},
+		]);
+		await agent.run('hi');
+		const request = requests[0]! as unknown as Record<string, unknown> &
+			(typeof requests)[0];
+		expect(request.stream).toBe(true);
+		expect(request.cache_control).toEqual({type: 'ephemeral'});
+		expect(request.output_config).toEqual({effort: 'medium'});
+		expect(
+			request.tools!.every(
+				t => 'eager_input_streaming' in t && t.eager_input_streaming,
+			),
+		).toBe(true);
+	});
 });

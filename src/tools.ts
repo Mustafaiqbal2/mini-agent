@@ -1,262 +1,463 @@
-// The tools the model can call. The agent is read-only on purpose: it can look at the
-// project and its git history, and load skills, but it can't change anything.
+// The model's tools. All three are read-only: the agent can look at the project
+// and its git history, but it can't change anything.
+//
+// A skill is activated the simple way the spec describes: the model reads its
+// SKILL.md with read_file, using the location from the catalog. The harness only
+// notices that read, to show it, to list the skill's other files and to avoid
+// loading the same instructions twice.
 
-import { execFile } from "node:child_process";
-import { readdir, readFile, realpath } from "node:fs/promises";
-import path from "node:path";
-import { promisify } from "node:util";
-import type Anthropic from "@anthropic-ai/sdk";
-import { skillContent, type Skill } from "./skills.js";
+import {execFile} from 'node:child_process';
+import {readdir, readFile, stat} from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {promisify} from 'node:util';
+import type Anthropic from '@anthropic-ai/sdk';
+import {distance} from 'fastest-levenshtein';
+import {z} from 'zod';
+import {shortPath, skillResources, type Skill} from './skills.js';
 
-const run = promisify(execFile);
+const MAX_LINES = 2000;
+const MAX_LINE_CHARS = 2000;
+const MAX_OUTPUT_BYTES = 128 * 1024;
+const MAX_FILE_BYTES = 10 * 1024 * 1024;
+const MAX_ENTRIES = 500;
 
-type Tool = Anthropic.Beta.BetaTool;
-type ToolUse = Anthropic.Beta.BetaToolUseBlock;
-type ToolResult = Anthropic.Beta.BetaToolResultBlockParam;
+const ReadFile = z.object({
+	file_path: z
+		.string()
+		.describe(
+			'The file to read: relative to the project root, or absolute.',
+		),
+	offset: z
+		.number()
+		.int()
+		.min(1)
+		.optional()
+		.describe('The first line to read, counted from 1. Default 1.'),
+	limit: z
+		.number()
+		.int()
+		.min(1)
+		.optional()
+		.describe(`How many lines to read. Default ${MAX_LINES}.`),
+});
 
-export type ToolEvent =
-  | { type: "skill"; name: string }
-  | { type: "tool"; name: string; summary: string };
+const ReadDirectory = z.object({
+	path: z
+		.string()
+		.describe(
+			'The folder to list, relative to the project root. "." is the root.',
+		),
+});
 
-/** A tool failure the model should see (and can recover from), as opposed to a bug. */
+const Git = z.object({
+	args: z
+		.array(z.string())
+		.min(1)
+		.describe('Arguments after `git`, e.g. ["log", "--oneline", "-20"].'),
+});
+
+const GIT_READ_ONLY = new Set([
+	'log',
+	'show',
+	'diff',
+	'status',
+	'shortlog',
+	'describe',
+	'rev-parse',
+	'ls-files',
+	'blame',
+	'for-each-ref',
+]);
+
+const TOOLS = {
+	read_file: {
+		schema: ReadFile,
+		description: `Read a text file as numbered lines, ${MAX_LINES} lines at a time. Use offset and limit for long files. Reading a skill's SKILL.md activates that skill.`,
+	},
+	read_directory: {
+		schema: ReadDirectory,
+		description:
+			'List the folders and files in one folder (not recursive).',
+	},
+	git: {
+		schema: Git,
+		description: `Run a read-only git command in the project: ${[...GIT_READ_ONLY].join(', ')}. For tags, use ["for-each-ref", "refs/tags"] or ["describe", "--tags"].`,
+	},
+};
+
+type ToolName = keyof typeof TOOLS;
+
+const KIND: Record<ToolName, ToolEvent['kind']> = {
+	read_file: 'read',
+	read_directory: 'list',
+	git: 'git',
+};
+
+/** Tool definitions for the Messages API, with JSON Schemas generated from the zod schemas. */
+export const toolDefinitions: Anthropic.Tool[] = Object.entries(TOOLS).map(
+	([name, {schema, description}]) => {
+		const {$schema, ...inputSchema} = z.toJSONSchema(schema);
+		return {
+			name,
+			description,
+			input_schema: inputSchema as Anthropic.Tool.InputSchema,
+			// Inputs stream as they are generated; we validate them ourselves below.
+			eager_input_streaming: true,
+		};
+	},
+);
+
+/** What the UI shows for each tool call. */
+export type ToolEvent = {
+	type: 'tool';
+	kind: 'skill' | 'read' | 'list' | 'git';
+	target: string;
+	error?: string;
+};
+
+/** A failure the model should see and can recover from, as opposed to a bug. */
 class ToolError extends Error {}
 
-const MAX_FILE_CHARS = 100_000;
-const MAX_GIT_CHARS = 30_000;
-const MAX_LIST_ENTRIES = 300;
-
 export class Toolbox {
-  /** Skills the model has activated in this session, by name. */
-  readonly activated = new Set<string>();
-  readonly definitions: Tool[];
-  private readonly skillsByName: Map<string, Skill>;
+	/** Skills whose SKILL.md is in the conversation, by name. */
+	readonly active = new Set<string>();
+	/** Last read of each file window, to answer an unchanged re-read with a short note. */
+	private readonly seen = new Map<string, number>();
 
-  constructor(
-    private readonly projectDir: string,
-    skills: Skill[],
-    private readonly onEvent: (event: ToolEvent) => void = () => {},
-  ) {
-    this.skillsByName = new Map(skills.map((s) => [s.name, s]));
-    this.definitions = toolDefinitions(skills);
-  }
+	constructor(
+		private readonly root: string,
+		private readonly skills: Skill[],
+		private readonly onEvent: (event: ToolEvent) => void,
+	) {}
 
-  async run(call: ToolUse): Promise<ToolResult> {
-    try {
-      const content = await this.dispatch(call.name, call.input as Record<string, unknown>);
-      return { type: "tool_result", tool_use_id: call.id, content };
-    } catch (error) {
-      if (!(error instanceof ToolError) && !isFsError(error)) throw error;
-      return { type: "tool_result", tool_use_id: call.id, content: error.message, is_error: true };
-    }
-  }
+	/** Saves the state, so a turn that fails can be undone together with its messages. */
+	snapshot(): () => void {
+		const active = new Set(this.active);
+		const seen = new Map(this.seen);
+		return () => {
+			this.active.clear();
+			for (const name of active) this.active.add(name);
+			this.seen.clear();
+			for (const [key, value] of seen) this.seen.set(key, value);
+		};
+	}
 
-  private dispatch(name: string, input: Record<string, unknown>): Promise<string> {
-    switch (name) {
-      case "activate_skill":
-        return this.activateSkill(String(input.name));
-      case "list_files":
-        return this.listFiles(String(input.path));
-      case "read_file":
-        return this.readFile(String(input.path));
-      case "git":
-        return this.git(Array.isArray(input.args) ? input.args.map(String) : []);
-      default:
-        throw new ToolError(`Unknown tool: ${name}`);
-    }
-  }
+	async run(
+		call: Anthropic.ToolUseBlock,
+	): Promise<Anthropic.ToolResultBlockParam> {
+		const result = (content: string, error?: string) => ({
+			type: 'tool_result' as const,
+			tool_use_id: call.id,
+			content,
+			...(error ? {is_error: true} : {}),
+		});
 
-  private async activateSkill(name: string): Promise<string> {
-    const skill = this.skillsByName.get(name);
-    if (!skill) throw new ToolError(`No skill named "${name}".`);
-    if (this.activated.has(name)) return `The ${name} skill is already loaded earlier in this conversation. Follow it from there.`;
+		const tool = TOOLS[call.name as ToolName];
+		if (!tool)
+			return result(
+				`There is no tool named ${call.name}.`,
+				'unknown tool',
+			);
 
-    this.activated.add(name);
-    this.onEvent({ type: "skill", name });
-    return skillContent(skill);
-  }
+		// Eager input streaming skips the API's own validation, so check the input here.
+		const input = tool.schema.safeParse(call.input);
+		if (!input.success) {
+			this.onEvent({
+				type: 'tool',
+				kind: KIND[call.name as ToolName],
+				target: call.name,
+				error: 'invalid input',
+			});
+			return result(
+				JSON.stringify({INVALID_JSON: JSON.stringify(call.input)}),
+				'invalid',
+			);
+		}
 
-  private async listFiles(target: string): Promise<string> {
-    const dir = await this.resolve(target);
-    this.onEvent({ type: "tool", name: "list_files", summary: this.display(dir) });
+		const event = describe(call.name as ToolName, input.data, this.root);
+		try {
+			const {content, skill} = await this.dispatch(
+				call.name as ToolName,
+				input.data,
+			);
+			this.onEvent(
+				skill ? {...event, kind: 'skill', target: skill} : event,
+			);
+			return result(content);
+		} catch (error) {
+			if (!(error instanceof ToolError)) throw error;
+			this.onEvent({...event, error: error.message});
+			return result(error.message, error.message);
+		}
+	}
 
-    const entries = (await readdir(dir, { withFileTypes: true }))
-      .map((e) => (e.isDirectory() ? `${e.name}/` : e.name))
-      .sort();
-    const shown = entries.slice(0, MAX_LIST_ENTRIES);
-    const more = entries.length - shown.length;
-    return shown.join("\n") + (more > 0 ? `\n… and ${more} more` : "") || "(empty folder)";
-  }
+	/** Forgets everything, for a new conversation. */
+	reset(): void {
+		this.active.clear();
+		this.seen.clear();
+	}
 
-  private async readFile(target: string): Promise<string> {
-    const file = await this.resolve(target);
-    if (isSecretFile(file)) throw new ToolError(`${target} looks like a secrets file, so it isn't sent to the model.`);
-    this.onEvent({ type: "tool", name: "read_file", summary: this.display(file) });
+	private dispatch(
+		name: ToolName,
+		input: unknown,
+	): Promise<{content: string; skill?: string}> {
+		switch (name) {
+			case 'read_file':
+				return this.readFile(input as z.infer<typeof ReadFile>);
+			case 'read_directory':
+				return this.readDirectory(
+					input as z.infer<typeof ReadDirectory>,
+				);
+			case 'git':
+				return this.git(input as z.infer<typeof Git>);
+		}
+	}
 
-    const text = await readFile(file, "utf8");
-    if (text.length <= MAX_FILE_CHARS) return text;
-    return `${text.slice(0, MAX_FILE_CHARS)}\n\n[truncated: showing ${MAX_FILE_CHARS} of ${text.length} characters]`;
-  }
+	private async readFile({
+		file_path,
+		offset = 1,
+		limit = MAX_LINES,
+	}: z.infer<typeof ReadFile>) {
+		const file = this.resolve(file_path);
+		const shown = shortPath(file, this.root);
+		const info = await stat(file).catch(() => undefined);
+		if (!info) throw new ToolError(await this.notFound(file));
+		if (info.isDirectory()) {
+			throw new ToolError(
+				`${shown} is a folder. Use read_directory to list it.`,
+			);
+		}
+		if (info.size > MAX_FILE_BYTES) {
+			throw new ToolError(
+				`${shown} is too large to read (${Math.round(info.size / 1e6)} MB).`,
+			);
+		}
 
-  private async git(args: string[]): Promise<string> {
-    checkReadOnlyGit(args);
-    const [subcommand, ...rest] = args;
+		const key = `${file}:${offset}:${limit}`;
+		if (this.seen.get(key) === info.mtimeMs) {
+			return {
+				content: `${shown} has not changed since you read it. Use the earlier result.`,
+			};
+		}
 
-    // Git can print a skill's files too (git show HEAD:.skills/x/SKILL.md, or any diff), so the
-    // same rule as read_file applies: an inactive skill's files stay out of the output.
-    const hidden = this.inactiveSkillDirs();
-    const touched = hidden.find((dir) => rest.some((arg) => arg.replace(/\\/g, "/").includes(dir)));
-    if (touched) throw new ToolError(`${touched} belongs to a skill that isn't active. Activate the skill first if the task needs it.`);
-    const pathspecs = hidden.length > 0 && printsFileContents(subcommand!, rest) ? excluding(rest, hidden) : rest;
+		const bytes = await readFile(file);
+		if (bytes.subarray(0, 8000).includes(0)) {
+			throw new ToolError(`${shown} is a binary file.`);
+		}
+		const lines = bytes.toString('utf8').split(/\r?\n/);
+		if (lines.at(-1) === '') lines.pop();
+		if (offset > Math.max(lines.length, 1)) {
+			throw new ToolError(`${shown} has only ${lines.length} lines.`);
+		}
 
-    this.onEvent({ type: "tool", name: "git", summary: `git ${args.join(" ")}` });
-    const safety = ["diff", "log", "show"].includes(subcommand!) ? ["--no-ext-diff", "--no-textconv"] : [];
-    try {
-      const { stdout } = await run("git", ["--no-pager", "-c", "core.fsmonitor=false", subcommand!, ...safety, ...pathspecs], {
-        cwd: this.projectDir,
-        timeout: 15_000,
-        maxBuffer: 4 * 1024 * 1024,
-        env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
-      });
-      const out = stdout.trim() || "(no output)";
-      return out.length <= MAX_GIT_CHARS ? out : `${out.slice(0, MAX_GIT_CHARS)}\n[truncated]`;
-    } catch (error) {
-      const stderr = (error as { stderr?: string }).stderr?.trim();
-      throw new ToolError(stderr || (error as Error).message);
-    }
-  }
+		let content = '';
+		let last = offset - 1;
+		for (const line of lines.slice(offset - 1, offset - 1 + limit)) {
+			const clamped =
+				line.length > MAX_LINE_CHARS
+					? `${line.slice(0, MAX_LINE_CHARS)}…`
+					: line;
+			const numbered = `${String(last + 1).padStart(6)}\t${clamped}\n`;
+			if (content.length + numbered.length > MAX_OUTPUT_BYTES) break;
+			content += numbered;
+			last++;
+		}
+		if (last < lines.length) {
+			content += `\n[Lines ${offset}-${last} of ${lines.length}. Continue with offset=${last + 1}.]\n`;
+		}
+		this.seen.set(key, info.mtimeMs);
 
-  /**
-   * Resolves a path the model gave us and checks it may be read: it must be inside the project
-   * or inside a skill the model has activated. Files of skills that aren't active stay out of
-   * reach, so a skill can only enter the context through activate_skill.
-   */
-  private async resolve(target: string): Promise<string> {
-    const real = await realpath(path.resolve(this.projectDir, target));
-    const projectRoot = await realpath(this.projectDir);
+		// Reading a skill's SKILL.md is how the model activates it.
+		const skill = this.skills.find(
+			s => path.relative(s.location, file) === '',
+		);
+		if (!skill || this.active.has(skill.name)) return {content};
+		this.active.add(skill.name);
+		return {
+			content: content + (await skillNote(skill, this.root)),
+			skill: skill.name,
+		};
+	}
 
-    for (const skill of this.skillsByName.values()) {
-      const skillDir = await realpath(skill.dir).catch(() => skill.dir);
-      if (!isInside(real, skillDir)) continue;
-      if (this.activated.has(skill.name)) return real;
-      throw new ToolError(`${target} belongs to the ${skill.name} skill. Activate the skill first if the task needs it.`);
-    }
-    if (isInside(real, projectRoot)) return real;
-    throw new ToolError(`${target} is outside the project.`);
-  }
+	/** The user typed /<skill>: the harness loads the skill itself and puts it in the user message. */
+	async loadSkill(skill: Skill): Promise<string> {
+		const text = await readFile(skill.location, 'utf8');
+		this.active.add(skill.name);
+		this.onEvent({type: 'tool', kind: 'skill', target: skill.name});
+		return [
+			`<skill_content name="${skill.name}">`,
+			text.trim(),
+			(await skillNote(skill, this.root)).trim(),
+			'</skill_content>',
+		].join('\n');
+	}
 
-  /** Folders of project skills that haven't been activated, relative to the project, with / separators. */
-  private inactiveSkillDirs(): string[] {
-    return [...this.skillsByName.values()]
-      .filter((skill) => !this.activated.has(skill.name) && isInside(skill.dir, this.projectDir))
-      .map((skill) => path.relative(this.projectDir, skill.dir).split(path.sep).join("/"));
-  }
+	private async readDirectory({path: dir}: z.infer<typeof ReadDirectory>) {
+		const folder = this.resolve(dir);
+		const shown = shortPath(folder, this.root);
+		const entries = await readdir(folder, {withFileTypes: true}).catch(
+			error => {
+				throw new ToolError(
+					error.code === 'ENOTDIR'
+						? `${shown} is a file. Use read_file.`
+						: `${shown} does not exist.`,
+				);
+			},
+		);
 
-  private display(file: string): string {
-    return path.relative(this.projectDir, file) || ".";
-  }
+		const visible = entries.filter(e => e.name !== '.git');
+		const folders = visible
+			.filter(e => e.isDirectory())
+			.map(e => `${e.name}/`)
+			.sort();
+		const files = visible
+			.filter(e => !e.isDirectory())
+			.map(e => e.name)
+			.sort();
+		const listed = [...folders, ...files];
+		const more =
+			listed.length > MAX_ENTRIES
+				? `\n[${listed.length - MAX_ENTRIES} more not shown]`
+				: '';
+
+		return {
+			content: `${shown}: ${folders.length} folders, ${files.length} files\n${listed.slice(0, MAX_ENTRIES).join('\n')}${more}`,
+		};
+	}
+
+	private async git({args}: z.infer<typeof Git>) {
+		const [command] = args;
+		if (!GIT_READ_ONLY.has(command!)) {
+			throw new ToolError(
+				`git ${command} is not allowed. Read-only commands: ${[...GIT_READ_ONLY].join(', ')}.`,
+			);
+		}
+		// These options write files, run programs or read outside the repository.
+		const unsafe = args.find(arg =>
+			/^--(output|ext-diff|no-index|exec|contents)\b/.test(arg),
+		);
+		if (unsafe) throw new ToolError(`The ${unsafe} option is not allowed.`);
+
+		try {
+			const {stdout} = await promisify(execFile)(
+				'git',
+				['--no-pager', '-c', 'color.ui=never', ...args],
+				{cwd: this.root, timeout: 15_000, maxBuffer: 8 * 1024 * 1024},
+			);
+			const output =
+				stdout.length > MAX_OUTPUT_BYTES
+					? `${stdout.slice(0, MAX_OUTPUT_BYTES)}\n[Output cut at 128 KB. Narrow the command.]`
+					: stdout;
+			return {content: output || '(no output)'};
+		} catch (error) {
+			const {stderr, message} = error as {
+				stderr?: string;
+				message: string;
+			};
+			throw new ToolError((stderr || message).trim());
+		}
+	}
+
+	/** Inside the project or a skill folder, and never a file that may hold secrets. */
+	private resolve(input: string): string {
+		const file = path.resolve(
+			this.root,
+			input.replace(/^~(?=$|[\\/])/, os.homedir()),
+		);
+		const allowed = [this.root, ...this.skills.map(s => s.dir)];
+		if (!allowed.some(dir => isInside(dir, file))) {
+			throw new ToolError(
+				`${input} is outside the project, so it can't be read.`,
+			);
+		}
+		if (SECRETS.test(path.basename(file))) {
+			throw new ToolError(
+				`${shortPath(file, this.root)} may hold secrets, so it is not read.`,
+			);
+		}
+		return file;
+	}
+
+	/** "Did you mean …?" from the files next to the one that is missing. */
+	private async notFound(file: string): Promise<string> {
+		const shown = shortPath(file, this.root);
+		const dir = path.dirname(file);
+		const names = await readdir(dir).catch(() => undefined);
+		if (!names)
+			return `${shown} does not exist, and neither does its folder.`;
+
+		const wanted = path.basename(file).toLowerCase();
+		const close = names
+			.filter(name => {
+				const lower = name.toLowerCase();
+				return (
+					distance(lower, wanted) <= 2 ||
+					lower.startsWith(wanted.replace(/\.[^.]*$/, '') + '.')
+				);
+			})
+			.slice(0, 3)
+			.map(name => shortPath(path.join(dir, name), this.root));
+		return close.length
+			? `${shown} does not exist. Did you mean ${close.join(', ')}?`
+			: `${shown} does not exist.`;
+	}
 }
 
-const PATCH_FLAG = /^(-p|-u|--patch|--patch-with-stat|--patch-with-raw|-U\d*|--unified(=\d+)?|--word-diff(=.+)?)$/;
+const SECRETS =
+	/^(\.env(\.(?!example$|sample$)[\w.-]+)?|\.npmrc|\.netrc|id_(rsa|dsa|ecdsa|ed25519)|.*\.(pem|key|p12|pfx))$/i;
 
-/** show and diff print file contents by default; log only with a patch flag. */
-function printsFileContents(subcommand: string, args: string[]): boolean {
-  return subcommand === "show" || subcommand === "diff" || (subcommand === "log" && args.some((a) => PATCH_FLAG.test(a)));
+function isInside(dir: string, file: string): boolean {
+	const relative = path.relative(dir, file);
+	return (
+		relative === '' ||
+		(relative.split(path.sep)[0] !== '..' && !path.isAbsolute(relative))
+	);
 }
 
-/** Adds exclude pathspecs for the given folders, after any pathspecs the model already gave. */
-function excluding(args: string[], dirs: string[]): string[] {
-  const excludes = dirs.map((dir) => `:(exclude)${dir}`);
-  return args.includes("--") ? [...args, ...excludes] : [...args, "--", ".", ...excludes];
+/** Told to the model when a skill activates: where its relative paths point, and what else it holds. */
+async function skillNote(skill: Skill, root: string): Promise<string> {
+	const files = await skillResources(skill);
+	const folder = shortPath(skill.dir, root);
+	return [
+		'',
+		`[Skill "${skill.name}" is now active. Its folder is ${folder}; paths in it are relative to that folder.`,
+		files.length
+			? `Other files in this skill, to read only when the instructions point to them: ${files.join(', ')}]`
+			: 'It has no other files.]',
+	].join('\n');
 }
 
-function toolDefinitions(skills: Skill[]): Tool[] {
-  const tools: Tool[] = [];
-  // No skills, no activation tool: the spec says not to register it then.
-  if (skills.length > 0) {
-    tools.push({
-      name: "activate_skill",
-      description:
-        "Load the full instructions of one of the available skills. Call it when the user's task matches a skill's description, before you start the task.",
-      input_schema: {
-        type: "object",
-        properties: { name: { type: "string", enum: skills.map((s) => s.name), description: "The skill's name." } },
-        required: ["name"],
-        additionalProperties: false,
-      },
-      strict: true,
-    });
-  }
-  tools.push(
-    {
-      name: "list_files",
-      description: "List the files and folders in a folder of the project, or of an activated skill. Folders end with /. Use \".\" for the project root.",
-      input_schema: pathSchema("Folder path, relative to the project root, or absolute."),
-      strict: true,
-    },
-    {
-      name: "read_file",
-      description: "Read a text file of the project, or a file of an activated skill (use the absolute path from its skill directory).",
-      input_schema: pathSchema("File path, relative to the project root, or absolute."),
-      strict: true,
-    },
-    {
-      name: "git",
-      description: `Run a read-only git command in the project. Allowed subcommands: ${[...READ_ONLY_GIT].join(", ")} (tag only for listing). Pass the arguments without "git", for example ["log", "--oneline", "-20"].`,
-      input_schema: {
-        type: "object",
-        properties: { args: { type: "array", items: { type: "string" }, description: "Arguments after \"git\"." } },
-        required: ["args"],
-        additionalProperties: false,
-      },
-      strict: true,
-    },
-  );
-  return tools;
-}
-
-function pathSchema(description: string): Tool["input_schema"] {
-  return {
-    type: "object",
-    properties: { path: { type: "string", description } },
-    required: ["path"],
-    additionalProperties: false,
-  };
-}
-
-const READ_ONLY_GIT = new Set(["log", "show", "diff", "status", "describe", "shortlog", "rev-parse", "ls-files", "blame", "tag"]);
-// Flags that write files or read outside the repository even on a read-only subcommand.
-const BLOCKED_FLAG = /^--(output|no-index|ext-diff|textconv)\b/;
-// `git tag NAME` creates a tag; only listing flags are allowed.
-const TAG_LIST_FLAG = /^(-l|--list|-n\d*|--sort=.+|--contains(=.+)?|--merged(=.+)?|--no-merged(=.+)?|--points-at(=.+)?|--format=.+)$/;
-
-export function checkReadOnlyGit(args: string[]): void {
-  const [subcommand, ...rest] = args;
-  if (!subcommand || !READ_ONLY_GIT.has(subcommand)) {
-    throw new ToolError(`git ${subcommand ?? ""} is not allowed. Read-only subcommands only: ${[...READ_ONLY_GIT].join(", ")}.`);
-  }
-  const blocked = rest.find((arg) => BLOCKED_FLAG.test(arg));
-  if (blocked) throw new ToolError(`git option ${blocked} is not allowed here.`);
-  if (subcommand === "tag") {
-    // Tag-name patterns are fine once -l/--list makes it a listing.
-    const listing = rest.includes("-l") || rest.includes("--list");
-    if (!rest.every((arg) => TAG_LIST_FLAG.test(arg) || (listing && !arg.startsWith("-")))) {
-      throw new ToolError("git tag is only allowed for listing tags (for example: tag --list, tag --sort=-creatordate).");
-    }
-  }
-}
-
-const SECRET_FILE = /^(\.env(\..+)?|.*\.(pem|key|p12|pfx)|id_(rsa|ed25519|ecdsa)(\.pub)?|\.npmrc|\.netrc)$/i;
-
-function isSecretFile(file: string): boolean {
-  const name = path.basename(file);
-  return SECRET_FILE.test(name) && name !== ".env.example";
-}
-
-function isInside(file: string, dir: string): boolean {
-  const relative = path.relative(dir, file);
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
-}
-
-function isFsError(error: unknown): error is NodeJS.ErrnoException {
-  return error instanceof Error && typeof (error as NodeJS.ErrnoException).code === "string";
+function describe(name: ToolName, input: unknown, root: string): ToolEvent {
+	switch (name) {
+		case 'read_file': {
+			const {file_path, offset} = input as z.infer<typeof ReadFile>;
+			const target = shortPath(path.resolve(root, file_path), root);
+			return {
+				type: 'tool',
+				kind: 'read',
+				target: offset ? `${target}:${offset}` : target,
+			};
+		}
+		case 'read_directory': {
+			const target = shortPath(
+				path.resolve(
+					root,
+					(input as z.infer<typeof ReadDirectory>).path,
+				),
+				root,
+			);
+			return {
+				type: 'tool',
+				kind: 'list',
+				target: target === '.' ? './' : `${target}/`,
+			};
+		}
+		case 'git':
+			return {
+				type: 'tool',
+				kind: 'git',
+				target: (input as z.infer<typeof Git>).args.join(' '),
+			};
+	}
 }
