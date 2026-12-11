@@ -31,6 +31,7 @@ export async function writeSkill(
 }
 
 type Block =
+	| {type: 'thinking'; thinking: string}
 	| {type: 'text'; text: string}
 	| {type: 'tool_use'; name: string; input: unknown};
 export type Turn =
@@ -82,7 +83,24 @@ export async function fakeClaude(turns: Turn[]) {
 			},
 		});
 		turn.content.forEach((block, index) => {
-			if (block.type === 'text') {
+			if (block.type === 'thinking') {
+				send('content_block_start', {
+					index,
+					content_block: {
+						type: 'thinking',
+						thinking: '',
+						signature: '',
+					},
+				});
+				send('content_block_delta', {
+					index,
+					delta: {type: 'thinking_delta', thinking: block.thinking},
+				});
+				send('content_block_delta', {
+					index,
+					delta: {type: 'signature_delta', signature: 'sig'},
+				});
+			} else if (block.type === 'text') {
 				send('content_block_start', {
 					index,
 					content_block: {type: 'text', text: ''},

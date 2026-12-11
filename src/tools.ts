@@ -1,5 +1,5 @@
-// The model's tools. All three are read-only: the agent can look at the project
-// and its git history, but it can't change anything.
+// The model's tools. All three are read-only: the agent can look at the project,
+// search it and read its git history, but it can't change anything.
 //
 // A skill is activated the simple way the spec describes: the model reads its
 // SKILL.md with read_file, using the location from the catalog. The harness only
@@ -68,6 +68,7 @@ const GIT_READ_ONLY = new Set([
 	'ls-files',
 	'blame',
 	'for-each-ref',
+	'grep',
 ]);
 
 const TOOLS = {
@@ -82,7 +83,7 @@ const TOOLS = {
 	},
 	git: {
 		schema: Git,
-		description: `Run a read-only git command in the project: ${[...GIT_READ_ONLY].join(', ')}. For tags, use ["for-each-ref", "refs/tags"] or ["describe", "--tags"].`,
+		description: `Run a read-only git command in the project: ${[...GIT_READ_ONLY].join(', ')}. Search the code with ["grep", "-n", "pattern"], find files with ["ls-files", "*name*"], and list tags with ["describe", "--tags"].`,
 	},
 };
 
@@ -113,6 +114,8 @@ export type ToolEvent = {
 	type: 'tool';
 	kind: 'skill' | 'read' | 'list' | 'git';
 	target: string;
+	/** What came back, in a few words: "84 lines", "3 folders, 9 files". */
+	detail?: string;
 	error?: string;
 };
 
@@ -177,12 +180,14 @@ export class Toolbox {
 
 		const event = describe(call.name as ToolName, input.data, this.root);
 		try {
-			const {content, skill} = await this.dispatch(
+			const {content, skill, detail} = await this.dispatch(
 				call.name as ToolName,
 				input.data,
 			);
 			this.onEvent(
-				skill ? {...event, kind: 'skill', target: skill} : event,
+				skill
+					? {...event, kind: 'skill', target: skill, detail}
+					: {...event, detail},
 			);
 			return result(content);
 		} catch (error) {
@@ -201,7 +206,7 @@ export class Toolbox {
 	private dispatch(
 		name: ToolName,
 		input: unknown,
-	): Promise<{content: string; skill?: string}> {
+	): Promise<{content: string; skill?: string; detail?: string}> {
 		switch (name) {
 			case 'read_file':
 				return this.readFile(input as z.infer<typeof ReadFile>);
@@ -238,6 +243,7 @@ export class Toolbox {
 		if (this.seen.get(key) === info.mtimeMs) {
 			return {
 				content: `${shown} has not changed since you read it. Use the earlier result.`,
+				detail: 'unchanged',
 			};
 		}
 
@@ -245,7 +251,7 @@ export class Toolbox {
 		if (bytes.subarray(0, 8000).includes(0)) {
 			throw new ToolError(`${shown} is a binary file.`);
 		}
-		const lines = bytes.toString('utf8').split(/\r?\n/);
+		const lines = bytes.toString('utf8').replace(/^﻿/, '').split(/\r?\n/);
 		if (lines.at(-1) === '') lines.pop();
 		if (offset > Math.max(lines.length, 1)) {
 			throw new ToolError(`${shown} has only ${lines.length} lines.`);
@@ -263,20 +269,25 @@ export class Toolbox {
 			content += numbered;
 			last++;
 		}
+		const partial = offset > 1 || last < lines.length;
 		if (last < lines.length) {
 			content += `\n[Lines ${offset}-${last} of ${lines.length}. Continue with offset=${last + 1}.]\n`;
 		}
 		this.seen.set(key, info.mtimeMs);
+		const detail = partial
+			? `lines ${offset}-${last} of ${lines.length}`
+			: count(lines.length, 'line');
 
 		// Reading a skill's SKILL.md is how the model activates it.
 		const skill = this.skills.find(
 			s => path.relative(s.location, file) === '',
 		);
-		if (!skill || this.active.has(skill.name)) return {content};
+		if (!skill || this.active.has(skill.name)) return {content, detail};
 		this.active.add(skill.name);
 		return {
 			content: content + (await skillNote(skill, this.root)),
 			skill: skill.name,
+			detail: `read ${shown}`,
 		};
 	}
 
@@ -284,7 +295,12 @@ export class Toolbox {
 	async loadSkill(skill: Skill): Promise<string> {
 		const text = await readFile(skill.location, 'utf8');
 		this.active.add(skill.name);
-		this.onEvent({type: 'tool', kind: 'skill', target: skill.name});
+		this.onEvent({
+			type: 'tool',
+			kind: 'skill',
+			target: skill.name,
+			detail: `loaded by /${skill.name}`,
+		});
 		return [
 			`<skill_content name="${skill.name}">`,
 			text.trim(),
@@ -321,8 +337,10 @@ export class Toolbox {
 				? `\n[${listed.length - MAX_ENTRIES} more not shown]`
 				: '';
 
+		const counts = `${count(folders.length, 'folder')}, ${count(files.length, 'file')}`;
 		return {
-			content: `${shown}: ${folders.length} folders, ${files.length} files\n${listed.slice(0, MAX_ENTRIES).join('\n')}${more}`,
+			content: `${shown}: ${counts}\n${listed.slice(0, MAX_ENTRIES).join('\n')}${more}`,
+			detail: counts,
 		};
 	}
 
@@ -334,8 +352,13 @@ export class Toolbox {
 			);
 		}
 		// These options write files, run programs or read outside the repository.
-		const unsafe = args.find(arg =>
-			/^--(output|ext-diff|no-index|exec|contents)\b/.test(arg),
+		// (-O, or --open-files-in-pager, makes git grep start a program.)
+		const unsafe = args.find(
+			arg =>
+				/^--(output|ext-diff|no-index|exec|contents|open-files-in-pager)\b/.test(
+					arg,
+				) ||
+				(command === 'grep' && /^-[^-]*O/.test(arg)),
 		);
 		if (unsafe) throw new ToolError(`The ${unsafe} option is not allowed.`);
 
@@ -349,12 +372,21 @@ export class Toolbox {
 				stdout.length > MAX_OUTPUT_BYTES
 					? `${stdout.slice(0, MAX_OUTPUT_BYTES)}\n[Output cut at 128 KB. Narrow the command.]`
 					: stdout;
-			return {content: output || '(no output)'};
+			const lines = output.split('\n').filter(Boolean).length;
+			return {
+				content: output || '(no output)',
+				detail: lines ? count(lines, 'line') : 'no output',
+			};
 		} catch (error) {
-			const {stderr, message} = error as {
+			const {code, stderr, message} = error as {
+				code?: number;
 				stderr?: string;
 				message: string;
 			};
+			// git grep exits with 1, and says nothing, when nothing matches.
+			if (command === 'grep' && code === 1 && !stderr?.trim()) {
+				return {content: 'No matches.', detail: 'no matches'};
+			}
 			throw new ToolError((stderr || message).trim());
 		}
 	}
@@ -379,16 +411,14 @@ export class Toolbox {
 		return file;
 	}
 
-	/** "Did you mean …?" from the files next to the one that is missing. */
+	/** "Did you mean …?": a close name in the same folder, or the same name elsewhere in the project. */
 	private async notFound(file: string): Promise<string> {
 		const shown = shortPath(file, this.root);
 		const dir = path.dirname(file);
-		const names = await readdir(dir).catch(() => undefined);
-		if (!names)
-			return `${shown} does not exist, and neither does its folder.`;
-
 		const wanted = path.basename(file).toLowerCase();
-		const close = names
+		const names = await readdir(dir).catch(() => undefined);
+
+		let close = (names ?? [])
 			.filter(name => {
 				const lower = name.toLowerCase();
 				return (
@@ -397,11 +427,53 @@ export class Toolbox {
 				);
 			})
 			.slice(0, 3)
-			.map(name => shortPath(path.join(dir, name), this.root));
-		return close.length
-			? `${shown} does not exist. Did you mean ${close.join(', ')}?`
-			: `${shown} does not exist.`;
+			.map(name => path.join(dir, name));
+		if (!close.length && isInside(this.root, file)) {
+			close = await findByName(this.root, wanted);
+		}
+
+		if (close.length) {
+			const paths = close.map(found => shortPath(found, this.root));
+			return `${shown} does not exist. Did you mean ${paths.join(', ')}?`;
+		}
+		return names
+			? `${shown} does not exist.`
+			: `${shown} does not exist, and neither does its folder.`;
 	}
+}
+
+const UNSEARCHED = new Set([
+	'.git',
+	'node_modules',
+	'dist',
+	'build',
+	'coverage',
+]);
+
+/** Up to 3 files called `name` (any case), nearest first. Gives up after 2000 folders. */
+async function findByName(root: string, name: string): Promise<string[]> {
+	const found: string[] = [];
+	const queue = [root];
+	for (let visited = 0; queue.length && visited < 2000; visited++) {
+		const entries = await readdir(queue[0]!, {withFileTypes: true}).catch(
+			() => [],
+		);
+		const dir = queue.shift()!;
+		for (const entry of entries) {
+			const full = path.join(dir, entry.name);
+			if (entry.isDirectory()) {
+				if (!UNSEARCHED.has(entry.name)) queue.push(full);
+			} else if (entry.name.toLowerCase() === name) {
+				found.push(full);
+				if (found.length === 3) return found;
+			}
+		}
+	}
+	return found;
+}
+
+function count(n: number, noun: string): string {
+	return `${n} ${noun}${n === 1 ? '' : 's'}`;
 }
 
 const SECRETS =

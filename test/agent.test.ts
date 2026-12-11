@@ -55,6 +55,7 @@ describe('Agent', () => {
 			type: 'tool',
 			kind: 'skill',
 			target: 'welcome-me',
+			detail: 'read .skills/welcome-me/SKILL.md',
 		});
 		expect(agent.activeSkills).toEqual(['welcome-me']);
 	});
@@ -153,7 +154,39 @@ describe('Agent', () => {
 		);
 	});
 
-	it('sends caching, effort and eager input streaming with every request', async () => {
+	it('shows the thinking before a tool call as progress, and sends it back unchanged', async () => {
+		const note = 'The user is new here, so the welcome-me skill fits.';
+		const {agent, requests, events} = await agentFor([
+			{
+				content: [
+					{type: 'thinking', thinking: note},
+					{
+						type: 'tool_use',
+						name: 'read_file',
+						input: {file_path: 'README.md'},
+					},
+				],
+				stop_reason: 'tool_use',
+			},
+			{content: [{type: 'text', text: 'Done.'}], stop_reason: 'end_turn'},
+		]);
+		await agent.run('new here');
+		expect(events).toContainEqual({type: 'thinking', delta: note});
+		expect(events).toContainEqual({type: 'narration', text: note});
+		expect(requests[1]!.messages[1]!.content).toContainEqual({
+			type: 'thinking',
+			thinking: note,
+			signature: 'sig',
+		});
+	});
+
+	it('says why when Claude declines', async () => {
+		const {agent} = await agentFor([{content: [], stop_reason: 'refusal'}]);
+		const result = await agent.run('something it declines');
+		expect(result.answer).toBe('Claude declined this request.');
+	});
+
+	it('sends the settings Sonnet 5.5 wants with every request', async () => {
 		const {agent, requests} = await agentFor([
 			{content: [{type: 'text', text: 'Hi.'}], stop_reason: 'end_turn'},
 		]);
@@ -161,6 +194,11 @@ describe('Agent', () => {
 		const request = requests[0]! as unknown as Record<string, unknown> &
 			(typeof requests)[0];
 		expect(request.stream).toBe(true);
+		expect(request.max_tokens).toBe(64_000);
+		expect(request.thinking).toEqual({
+			type: 'adaptive',
+			display: 'summarized',
+		});
 		expect(request.cache_control).toEqual({type: 'ephemeral'});
 		expect(request.output_config).toEqual({effort: 'medium'});
 		expect(

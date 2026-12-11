@@ -10,9 +10,10 @@ const MAX_TURNS = 30;
 
 export type AgentEvent =
 	| {type: 'request'}
-	| {type: 'thinking'}
+	/** Claude is thinking. `delta` is the next piece of its thinking summary. */
+	| {type: 'thinking'; delta: string}
 	| {type: 'text'; delta: string}
-	/** Text Claude wrote before it called tools. It is progress, not the answer. */
+	/** What Claude said or thought before it called tools: progress, not the answer. */
 	| {type: 'narration'; text: string}
 	| {type: 'retry'}
 	| ToolEvent;
@@ -124,14 +125,16 @@ export class Agent {
 			}
 			if (message.stop_reason !== 'tool_use' || calls.length === 0) {
 				return {
-					answer: finalAnswer(text, message.stop_reason),
+					answer: finalAnswer(text, message),
 					stopReason: message.stop_reason,
 					usage,
 					toolCalls,
 				};
 			}
 
-			if (text) this.options.onEvent({type: 'narration', text});
+			// On Sonnet 5.5 most notes between tool calls come back as thinking blocks.
+			const note = text || thoughtsOf(message);
+			if (note) this.options.onEvent({type: 'narration', text: note});
 			toolCalls += calls.length;
 			// The tools are fast and read-only, so they run one by one, in the order Claude asked.
 			const results: Anthropic.ToolResultBlockParam[] = [];
@@ -152,10 +155,14 @@ export class Agent {
 			const stream = this.options.client.messages.stream(
 				{
 					model: this.options.model,
-					max_tokens: 32_000,
+					// Thinking counts toward this too.
+					max_tokens: 64_000,
 					system: this.system,
 					tools: toolDefinitions,
 					messages: this.messages,
+					// Summaries instead of empty thinking blocks, so the user can see progress.
+					thinking: {type: 'adaptive', display: 'summarized'},
+					// The level recommended for agentic coding on Sonnet 5.5.
 					output_config: {effort: 'medium'},
 					// Caches the growing conversation too, so each turn re-reads it cheaply.
 					cache_control: {type: 'ephemeral'},
@@ -167,9 +174,12 @@ export class Agent {
 					event.type === 'content_block_start' &&
 					event.content_block.type === 'thinking'
 				) {
-					this.options.onEvent({type: 'thinking'});
+					this.options.onEvent({type: 'thinking', delta: ''});
 				}
 			});
+			stream.on('thinking', delta =>
+				this.options.onEvent({type: 'thinking', delta}),
+			);
 			stream.on('text', delta =>
 				this.options.onEvent({type: 'text', delta}),
 			);
@@ -199,23 +209,37 @@ function textOf(message: Anthropic.Message): string {
 		.trim();
 }
 
-function finalAnswer(
-	text: string,
-	stopReason: Anthropic.StopReason | null,
-): string {
-	if (stopReason === 'refusal')
-		return text || 'Claude declined to answer this request.';
-	if (stopReason === 'max_tokens')
+function thoughtsOf(message: Anthropic.Message): string {
+	return message.content
+		.filter(
+			(block): block is Anthropic.ThinkingBlock =>
+				block.type === 'thinking',
+		)
+		.map(block => block.thinking)
+		.join('\n')
+		.trim();
+}
+
+function finalAnswer(text: string, message: Anthropic.Message): string {
+	if (message.stop_reason === 'refusal') {
+		const category = message.stop_details?.category;
+		return (
+			text ||
+			`Claude declined this request${category ? ` (${category.replace(/_/g, ' ')})` : ''}.`
+		);
+	}
+	if (message.stop_reason === 'max_tokens') {
 		return `${text}\n\n[The answer hit the output limit and was cut off.]`;
+	}
 	return text;
 }
 
 export function systemPrompt(root: string, skills: Skill[]): string {
 	const base = `You are mini-agent, a small coding agent that runs in the user's terminal. You are working in the project at ${root}.
 
-You have three read-only tools: read_directory, read_file and git. You cannot edit files or run other commands. When a task needs that, tell the user exactly what to run or change.
+You have three read-only tools: read_directory, read_file and git. To find code, search it with git grep and find files with git ls-files rather than reading folder after folder. You cannot edit files or run other commands. When a task needs that, tell the user exactly what to run or change.
 
-Look before you answer. Use the tools to learn what you need, and never invent files, commands or facts that the project does not show. Call tools without commentary: the user sees only your final message, so put the whole answer there, in short, concrete Markdown.`;
+Look before you answer. Use the tools to learn what you need, and never invent files, commands or facts that the project does not show. While you work, the user sees each tool call and your short notes as progress. Your final message is the answer: make it complete on its own, in short, concrete Markdown.`;
 
 	if (skills.length === 0) return base;
 

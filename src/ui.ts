@@ -26,6 +26,7 @@ export class RunView {
 	private readonly skills: string[] = [];
 	private readonly timer?: NodeJS.Timeout;
 	private state: 'thinking' | 'writing' = 'thinking';
+	/** The streaming thinking summary, then the streaming text, shown dim under the spinner. */
 	private preview = '';
 	private frame = 0;
 	private printed = false;
@@ -51,17 +52,21 @@ export class RunView {
 				this.preview = '';
 				break;
 			case 'thinking':
+				if (this.state === 'writing') this.preview = '';
 				this.state = 'thinking';
+				// An empty delta starts a new thinking block.
+				this.preview += event.delta || (this.preview ? '\n' : '');
 				break;
 			case 'text':
+				if (this.state === 'thinking') this.preview = '';
 				this.state = 'writing';
 				this.preview += event.delta;
 				break;
 			case 'narration':
 				this.preview = '';
 				this.print(
-					err.dim(
-						`  ${figures.ellipsis} ${oneLine(event.text, width() - 6)}`,
+					err.dim.italic(
+						`  ${figures.ellipsis} ${oneLine(headline(event.text), width() - 6)}`,
 					),
 				);
 				break;
@@ -116,13 +121,17 @@ export class RunView {
 	private render(): void {
 		if (!this.live) return;
 		const status = `${accent(spinner.frames[this.frame % spinner.frames.length])} ${this.state} ${err.dim(this.elapsed())}`;
-		const tail = this.preview
-			.trimEnd()
+		const style = this.state === 'thinking' ? err.dim.italic : err.dim;
+		// Thinking shows as plain, compact lines; the answer keeps its layout.
+		const thinking = this.state === 'thinking';
+		const tail = (thinking ? plain(this.preview) : this.preview)
+			.trim()
 			.split('\n')
+			.filter(line => !thinking || line.trim())
 			.slice(-PREVIEW_LINES)
 			.filter((line, i, lines) => line || lines.length > 1)
 			.map(line =>
-				err.dim(
+				style(
 					`  ${figures.lineVertical} ${truncate(line, width() - 6)}`,
 				),
 			);
@@ -149,49 +158,81 @@ function stepLine(event: Extract<AgentEvent, {type: 'tool'}>): string {
 			: event.error;
 		return `  ${err.red(figures.cross)} ${err.dim(label)} ${event.target}  ${err.dim(oneLine(reason, width() - event.target.length - 14))}`;
 	}
+	const detail = event.detail ? `  ${err.dim(event.detail)}` : '';
 	if (event.kind === 'skill') {
-		return `  ${accent(figures.bullet)} ${accent(label)} ${accent.bold(event.target)}`;
+		return `  ${accent(figures.bullet)} ${accent(label)} ${accent.bold(event.target)}${detail}`;
 	}
-	return `  ${err.dim(figures.pointerSmall)} ${err.dim(label)} ${event.target}`;
+	return `  ${err.dim(figures.pointerSmall)} ${err.dim(label)} ${event.target}${detail}`;
 }
 
 /**
- * Colours the answer and wraps it at word boundaries for the terminal. The words
- * are never changed, so `> Welcome…` stays exactly as written, and an answer that
- * is piped or saved to a file is left byte for byte as Claude wrote it.
+ * The answer as it should look in a terminal: Markdown rendered (bold, code,
+ * headings, lists, links) and wrapped at word boundaries. Quote lines print
+ * exactly as written, so `> Welcome to our agent!` keeps its `>`. When stdout is
+ * not a terminal (a pipe or a file), the answer is the raw Markdown, byte for byte.
  */
 export function styleAnswer(text: string): string {
 	if (!chalk.level || !process.stdout.isTTY) return text;
 	const columns = (process.stdout.columns || 80) - 1;
 	let inFence = false;
-	return text
-		.split('\n')
-		.map(line => {
-			if (/^\s*```/.test(line)) {
-				inFence = !inFence;
-				return chalk.dim(line);
-			}
-			if (inFence) return chalk.cyan(line);
-			// Wrapped lines of a list item or a quote line up under its text.
-			const hang = /^\s*(?:[-*]|\d+\.|>)\s/.exec(line)?.[0].length ?? 0;
-			return wrapAnsi(styleLine(line), columns - hang, {trim: false})
+	const lines: string[] = [];
+	for (const line of text.split('\n')) {
+		if (/^\s*```/.test(line)) {
+			inFence = !inFence;
+			continue;
+		}
+		if (inFence) {
+			lines.push(chalk.cyan(`  ${line}`));
+			continue;
+		}
+		if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) {
+			lines.push(chalk.dim('─'.repeat(Math.min(columns, 60))));
+			continue;
+		}
+		// Wrapped lines of a list item or a quote line up under its text.
+		const hang = /^\s*(?:[-*]|\d+\.|>)\s/.exec(line)?.[0].length ?? 0;
+		lines.push(
+			wrapAnsi(renderLine(line), columns - hang, {trim: false})
 				.split('\n')
-				.join(`\n${' '.repeat(hang)}`);
-		})
-		.join('\n');
+				.join(`\n${' '.repeat(hang)}`),
+		);
+	}
+	return lines.join('\n');
 }
 
-function styleLine(line: string): string {
+function renderLine(line: string): string {
 	const quote = chalk.hex(ACCENT);
 	if (/^\s*>/.test(line)) return quote(line);
-	if (/^#{1,6}\s/.test(line)) return chalk.bold(line);
-	return line
-		.replace(
-			/^(\s*)([-*]|\d+\.)(\s)/,
-			(_, indent, bullet, space) => `${indent}${quote(bullet)}${space}`,
-		)
-		.replace(/`[^`]+`/g, code => chalk.cyan(code))
-		.replace(/\*\*[^*]+\*\*/g, bold => chalk.bold(bold));
+	const heading = /^#{1,6}\s+(.*)$/.exec(line);
+	if (heading) return chalk.bold(inline(heading[1]!));
+	// The bullet is styled after the text, so its colour codes are never read as Markdown.
+	const item = /^(\s*)([-*]|\d+\.)(\s)/.exec(line);
+	if (!item) return inline(line);
+	const [prefix = '', indent = '', bullet = '', space = ''] = item;
+	const mark = quote(bullet.length === 1 ? '•' : bullet);
+	return `${indent}${mark}${space}${inline(line.slice(prefix.length))}`;
+}
+
+/** `code`, **bold** and [links](url), left to right, so nothing inside code is touched. */
+function inline(text: string): string {
+	return text.replace(
+		/`([^`]+)`|\*\*(.+?)\*\*|\[([^\]]+)\]\(([^)\s]+)\)/g,
+		(_, code?: string, bold?: string, label?: string, url?: string) => {
+			if (code !== undefined) return chalk.cyan(code);
+			if (bold !== undefined) return chalk.bold(inline(bold));
+			return `${chalk.underline(label)} ${chalk.dim(`(${url})`)}`;
+		},
+	);
+}
+
+/** A thinking summary usually opens with a bold title ("**Searching the code**"): that is the line to show. */
+function headline(text: string): string {
+	return /^\s*\*\*(.+?)\*\*/.exec(text)?.[1] ?? plain(text);
+}
+
+/** Thinking summaries are Markdown too; the live preview shows them as plain text. */
+function plain(text: string): string {
+	return text.replace(/\*\*([^*]+)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1');
 }
 
 export function banner(info: {

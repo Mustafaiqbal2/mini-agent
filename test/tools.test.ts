@@ -44,6 +44,17 @@ describe('read_file', () => {
 		expect(text).toContain('[Lines 3-4 of 10. Continue with offset=5.]');
 	});
 
+	it('tells the UI how much it read', async () => {
+		const {call, events} = await setup();
+		await call('read_file', {file_path: 'notes.txt'});
+		expect(events.at(-1)).toMatchObject({
+			target: 'notes.txt',
+			detail: '10 lines',
+		});
+		await call('read_file', {file_path: 'notes.txt', offset: 9});
+		expect(events.at(-1)).toMatchObject({detail: 'lines 9-10 of 10'});
+	});
+
 	it('activates a skill when the model reads its SKILL.md, once', async () => {
 		const {call, toolbox, events} = await setup();
 		const first = await call('read_file', {
@@ -69,6 +80,18 @@ describe('read_file', () => {
 			error: true,
 			text: 'note.txt does not exist. Did you mean notes.txt?',
 		});
+	});
+
+	it('finds a file of the same name elsewhere in the project', async () => {
+		const {call, root} = await setup();
+		await mkdir(path.join(root, 'src/lib'), {recursive: true});
+		await writeFile(path.join(root, 'src/lib/agent.ts'), 'export {};');
+		expect((await call('read_file', {file_path: 'agent.ts'})).text).toBe(
+			'agent.ts does not exist. Did you mean src/lib/agent.ts?',
+		);
+		expect(
+			(await call('read_file', {file_path: 'lib/agent.ts'})).text,
+		).toBe('lib/agent.ts does not exist. Did you mean src/lib/agent.ts?');
 	});
 
 	it('refuses files outside the project and files that may hold secrets', async () => {
@@ -98,7 +121,7 @@ describe('read_directory', () => {
 	it('lists folders first, then files', async () => {
 		const {call} = await setup();
 		const {text} = await call('read_directory', {path: '.'});
-		expect(text).toBe('.: 1 folders, 1 files\n.skills/\nnotes.txt');
+		expect(text).toBe('.: 1 folder, 1 file\n.skills/\nnotes.txt');
 	});
 });
 
@@ -131,5 +154,18 @@ describe('git', () => {
 		expect(
 			(await call('git', {args: ['diff', '--output=x']})).text,
 		).toMatch(/not allowed/);
+
+		// git grep searches the code; it can't be made to open a program.
+		expect((await call('git', {args: ['grep', '-n', 'line 7']})).text).toBe(
+			'notes.txt:7:line 7\n',
+		);
+		expect(
+			(await call('git', {args: ['grep', 'nothing-like-this']})).text,
+		).toBe('No matches.');
+		for (const pager of ['-Ovim', '-iO', '--open-files-in-pager=vim']) {
+			expect(
+				(await call('git', {args: ['grep', pager, 'line']})).text,
+			).toMatch(/not allowed/);
+		}
 	});
 });
