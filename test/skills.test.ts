@@ -34,7 +34,11 @@ describe('discoverSkills', () => {
 		);
 		await writeSkill(home, '.agents/skills/c', 'name: c\ndescription: C.');
 
-		const {skills, diagnostics} = await discoverSkills(root, home);
+		const {skills, diagnostics} = await discoverSkills(
+			root,
+			home,
+			await tempDir(),
+		);
 		expect(skills.map(s => [s.name, s.scope, s.description])).toEqual([
 			['a', 'project', 'Project A.'],
 			['b', 'project', 'B.'],
@@ -52,8 +56,32 @@ describe('discoverSkills', () => {
 			'.skills/outer/inner',
 			'name: inner\ndescription: I.',
 		);
-		const {skills} = await discoverSkills(root, await tempDir());
+		const {skills} = await discoverSkills(
+			root,
+			await tempDir(),
+			await tempDir(),
+		);
 		expect(skills.map(s => s.name)).toEqual(['outer']);
+	});
+
+	it('brings the built-in skills to any project, where a project skill wins', async () => {
+		const root = await tempDir();
+		await writeSkill(
+			root,
+			'.skills/welcome-me',
+			'name: welcome-me\ndescription: Our own welcome.',
+		);
+		const {skills, diagnostics} = await discoverSkills(
+			root,
+			await tempDir(),
+		);
+		expect(skills.map(s => [s.name, s.scope])).toEqual([
+			['changelog-generator', 'built-in'],
+			['internal-comms', 'built-in'],
+			['welcome-me', 'project'],
+		]);
+		expect(diagnostics).toHaveLength(1);
+		expect(diagnostics[0]!.message).toMatch(/also defined/);
 	});
 });
 
@@ -106,7 +134,11 @@ describe('skillCatalog', () => {
 			'name: x\ndescription: Use for <x> & y.',
 			'SECRET INSTRUCTIONS',
 		);
-		const {skills} = await discoverSkills(root, await tempDir());
+		const {skills} = await discoverSkills(
+			root,
+			await tempDir(),
+			await tempDir(),
+		);
 		const catalog = skillCatalog(skills, root);
 		expect(catalog).toContain('<name>x</name>');
 		expect(catalog).toContain(

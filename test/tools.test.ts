@@ -19,7 +19,11 @@ async function setup() {
 		path.join(root, '.skills/demo/examples/one.md'),
 		'Example.',
 	);
-	const {skills} = await discoverSkills(root, await tempDir());
+	const {skills} = await discoverSkills(
+		root,
+		await tempDir(),
+		await tempDir(),
+	);
 	const events: ToolEvent[] = [];
 	const toolbox = new Toolbox(root, skills, event => events.push(event));
 	let id = 0;
@@ -71,6 +75,26 @@ describe('read_file', () => {
 		});
 		expect(again.text).toMatch(/has not changed since you read it/);
 		expect(events.at(-1)).toMatchObject({kind: 'read'});
+	});
+
+	it("keeps a skill's other files closed until its SKILL.md is read", async () => {
+		const {call} = await setup();
+		expect(
+			await call('read_file', {
+				file_path: '.skills/demo/examples/one.md',
+			}),
+		).toEqual({
+			error: true,
+			text: '.skills/demo/examples/one.md belongs to the demo skill. Read .skills/demo/SKILL.md first, if the task calls for that skill.',
+		});
+		await call('read_file', {file_path: '.skills/demo/SKILL.md'});
+		expect(
+			(
+				await call('read_file', {
+					file_path: '.skills/demo/examples/one.md',
+				})
+			).text,
+		).toContain('Example.');
 	});
 
 	it('suggests a close name when a file does not exist', async () => {
@@ -167,5 +191,21 @@ describe('git', () => {
 				(await call('git', {args: ['grep', pager, 'line']})).text,
 			).toMatch(/not allowed/);
 		}
+
+		// A skill that isn't active stays out of git's output too.
+		const show = await call('git', {args: ['show', 'HEAD']});
+		expect(show.text).toContain('+line 7');
+		expect(show.text).not.toContain('Do the thing.');
+		expect((await call('git', {args: ['grep', 'Do the thing']})).text).toBe(
+			'No matches.',
+		);
+		expect(
+			(await call('git', {args: ['show', 'HEAD:.skills/demo/SKILL.md']}))
+				.text,
+		).toMatch(/holds the demo skill/);
+		await call('read_file', {file_path: '.skills/demo/SKILL.md'});
+		expect(
+			(await call('git', {args: ['grep', '-l', 'Do the thing']})).text,
+		).toBe('.skills/demo/SKILL.md\n');
 	});
 });

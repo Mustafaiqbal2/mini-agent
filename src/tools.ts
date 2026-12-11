@@ -4,7 +4,8 @@
 // A skill is activated the simple way the spec describes: the model reads its
 // SKILL.md with read_file, using the location from the catalog. The harness only
 // notices that read, to show it, to list the skill's other files and to avoid
-// loading the same instructions twice.
+// loading the same instructions twice. Until then the skill's other files stay
+// closed, and git leaves its folder out, so nothing of it reaches the context.
 
 import {execFile} from 'node:child_process';
 import {readdir, readFile, stat} from 'node:fs/promises';
@@ -70,6 +71,9 @@ const GIT_READ_ONLY = new Set([
 	'for-each-ref',
 	'grep',
 ]);
+
+/** Commands that can print the contents of files, so inactive skills are left out of them. */
+const SHOWS_CONTENT = new Set(['log', 'show', 'diff', 'grep']);
 
 const TOOLS = {
 	read_file: {
@@ -226,6 +230,17 @@ export class Toolbox {
 	}: z.infer<typeof ReadFile>) {
 		const file = this.resolve(file_path);
 		const shown = shortPath(file, this.root);
+		// A skill's other files are its third tier: they load only after its SKILL.md.
+		const owner = this.skills.find(s => isInside(s.dir, file));
+		if (
+			owner &&
+			!this.active.has(owner.name) &&
+			path.relative(owner.location, file) !== ''
+		) {
+			throw new ToolError(
+				`${shown} belongs to the ${owner.name} skill. Read ${shortPath(owner.location, this.root)} first, if the task calls for that skill.`,
+			);
+		}
 		const info = await stat(file).catch(() => undefined);
 		if (!info) throw new ToolError(await this.notFound(file));
 		if (info.isDirectory()) {
@@ -362,10 +377,30 @@ export class Toolbox {
 		);
 		if (unsafe) throw new ToolError(`The ${unsafe} option is not allowed.`);
 
+		// A skill that isn't active must not reach the context through git either
+		// (`git show` of the commit that added it, `git log -p`, `git grep`).
+		const hidden = this.skills
+			.filter(s => !this.active.has(s.name) && isInside(this.root, s.dir))
+			.map(s => ({name: s.name, dir: shortPath(s.dir, this.root)}));
+		const named = hidden.find(({dir}) =>
+			args.slice(1).some(arg => arg.replace(/\\/g, '/').includes(dir)),
+		);
+		if (named) {
+			throw new ToolError(
+				`${named.dir} holds the ${named.name} skill. Read its SKILL.md with read_file first, if the task calls for that skill.`,
+			);
+		}
+		// (--follow takes exactly one path, which the check above has already vetted.)
+		const excludes =
+			SHOWS_CONTENT.has(command!) && !args.includes('--follow')
+				? hidden.map(({dir}) => `:(exclude)${dir}`)
+				: [];
+		if (excludes.length && !args.includes('--')) excludes.unshift('--');
+
 		try {
 			const {stdout} = await promisify(execFile)(
 				'git',
-				['--no-pager', '-c', 'color.ui=never', ...args],
+				['--no-pager', '-c', 'color.ui=never', ...args, ...excludes],
 				{cwd: this.root, timeout: 15_000, maxBuffer: 8 * 1024 * 1024},
 			);
 			const output =

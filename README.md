@@ -4,101 +4,123 @@ A small coding agent for the terminal. It's a Node.js CLI on Claude Sonnet (`cla
 
 ## Try it
 
-You need Node 22.12+ and an Anthropic API key (`ANTHROPIC_API_KEY`, or `ant auth login`). One command clones it, installs, builds and asks the first question:
+You need Node 22.12+, git, and Claude API credentials (`ANTHROPIC_API_KEY`, or `ant auth login`). One command clones it, installs, builds and asks the first question:
 
 ```sh
 git clone https://github.com/Mustafaiqbal2/mini-agent && cd mini-agent && npm install && npm start -- "new to this project what should i do"
 ```
 
-After that, `npm start -- "<prompt>"` asks one question. `npm start` alone opens an interactive session, where `/skills` lists the skills and `/exit` quits.
-
-Example prompts:
+Example prompts, each with `npm start -- "<prompt>"`:
 
 | Prompt | What should happen |
 |---|---|
-| `new to this project what should i do` | Activates **welcome-me**. The answer starts with `> Welcome to our agent!`, then gives an overview of this repo and first steps taken from its real files. |
-| `what's the weather?` | Loads no skill. The welcome-me instructions never enter the context. |
+| `new to this project what should i do` | Activates **welcome-me**. The answer starts with `> Welcome to our agent!`, then explains this repo and gives first steps taken from its real files. |
+| `what's the weather?` | No skill is activated. welcome-me's instructions never enter the context. |
 | `write a changelog for the recent commits` | Activates **changelog-generator**, reads `git log` and writes user-facing release notes. |
-| `write a 3P update for the platform team: we shipped skill discovery, next is streaming, blocked on API keys for CI` | Activates **internal-comms**. That skill sends the agent to `examples/3p-updates.md`, which is read only at that moment. |
 
-Lines starting with `›` go to stderr and show what the agent is doing: which skills are available, which one it activated and which files it read. The answer itself goes to stdout. Add `-q` to see only the answer, or run `npm start -- --skills` to see what was discovered and any validation warnings.
+The third skill, **internal-comms**, activates on something like `write a 3P update: we shipped skill discovery, next is streaming`. Its instructions then send the agent to `examples/3p-updates.md`, which is only read at that point.
+
+While it works, the agent shows its progress on stderr. You see what Claude is doing, which skill it activated and how, and every file it read or command it ran. The answer goes to stdout, rendered as Markdown on a terminal and left raw when piped.
+
+Other ways to run it:
+- `npm start` alone opens a session. `/skills` lists the skills, `/welcome-me` runs one yourself, `/clear` starts over and `/exit` quits.
+- `-q` prints only the answer, and `--skills` lists what was discovered along with any validation warnings.
+- `-C <folder>` works on another project. The three skills come along, because they're built in.
 
 ## How it implements the spec
 
-The spec is built around progressive disclosure, so the code keeps its three tiers separate (`src/skills.ts`):
+The spec is built on progressive disclosure: a short catalog first, a skill's instructions when a task needs them, and its other files only when those instructions point to them. The code keeps those three tiers apart.
 
-1. **Catalog (startup).** The agent scans `.skills/`, `.agents/skills/` and `~/.agents/skills/` for folders that contain a `SKILL.md`. Project skills win over user skills with the same name. Only each skill's `name` and `description` go into the system prompt, as an `<available_skills>` block. The description is the only thing the model uses to decide whether a skill applies.
-2. **Instructions (activation).** When a task matches a description, the model calls the `activate_skill` tool. Only then is the `SKILL.md` body read from disk. It comes back as `<skill_content>`, together with the skill's directory and a list of its other files. A skill that's already active isn't loaded twice.
-3. **Resources (on demand).** The resource files are listed, not read. The model reads one with `read_file` only when the instructions point to it.
+1. **Discovery** (`src/skills.ts`).
+   - Skill folders come from `.skills/` (the assignment's folder), `.agents/skills/`, `~/.agents/skills/`, and mini-agent's own built-in `.skills/`.
+   - A project skill wins over a user skill with the same name, and both win over a built-in one. The shadowed skill gets a warning.
+   - Validation is lenient, as the spec's client guide suggests. A name that breaks the rules or doesn't match its folder, or a field over its length limit, gets a warning, and the skill still loads.
+   - A skill with no description, or YAML that can't be read, is skipped and reported. An unquoted colon, the usual hand-written YAML mistake, is retried once with the value quoted.
+2. **Catalog.** The system prompt lists each skill's name, description and `SKILL.md` location in an `<available_skills>` block, and nothing more. Claude decides from the descriptions alone whether a skill fits. With no skills, there's no catalog at all.
+3. **Activation.**
+   - Claude activates a skill by reading its `SKILL.md` with `read_file`. This is the file-read approach from the spec's client guide, and the same way Command Code's own agent works.
+   - The harness notices that read. It shows it, adds where the skill's relative paths point and which other files the skill has (listed, not read), and won't load the same instructions twice.
+   - You can also activate a skill yourself with `/welcome-me`. Its instructions then go in with your message, wrapped in `<skill_content>`.
+4. **Resources.** A skill's other files stay closed until its `SKILL.md` has been read. After that, Claude reads them when the instructions say to.
 
-Validation is lenient, as the spec suggests for clients:
-- A name that breaks the naming rules or doesn't match its folder, or a field over its length limit, gives a warning and the skill still loads.
-- A skill with no description or with unreadable YAML is skipped and reported, because the model would have no way to know when to use it.
-- An unquoted colon in a description, the most common hand-written YAML mistake, is retried once with the value quoted.
-
-When there are no skills, neither the catalog nor the `activate_skill` tool is sent.
+No other route lets a skill into the context either. Asking git for an inactive skill's files is refused, and `git log`, `show`, `diff` and `grep` leave those folders out. Without this, a changelog request could pull welcome-me's text in through the diff of the commit that added it.
 
 ## The gotchas
 
-- **The registry's own `welcome-me` prints the wrong header.** The [skills registry](https://github.com/commandcodeai/agent-skills) has a `welcome-me` skill, but it requires `> Welcome to our Command Code assignment agent!`. The assignment asks for `> Welcome to our agent!`. Copying it would fail the flow, so the `welcome-me` skill here is written from scratch.
-- **"Not loaded into context" rules out the easy shortcut of putting every skill body in the system prompt.** Only the catalog is sent up front. A test checks that for `what's the weather?` the welcome-me instruction text appears nowhere in any request.
-- **The model could still read a skill's files directly**, which would load the skill by the back door. `read_file` and `list_files` refuse paths inside a skill until that skill has been activated. The same goes for git: `git show HEAD:.skills/...` is refused, and diffs leave out inactive skills' folders, so asking for a changelog can't pull welcome-me's instructions in through the initial commit.
-- **The header has to come first.** Models often write "Let me look at the project…" before calling tools. The CLI prints that kind of in-between text to stderr as progress, so the final answer reaches stdout untouched, header on its first line.
-- **The model must be Sonnet.** The default is `claude-sonnet-5-5`. `--model` or `MINI_AGENT_MODEL` can override it.
+- **The registry's own `welcome-me` prints the wrong header.** The [Command Code skills registry](https://github.com/commandcodeai/agent-skills) has a `welcome-me` skill, but it requires `> Welcome to our Command Code assignment agent!`. Copied as is, it would fail the flow, so the one here is written from scratch.
+- **"Should NOT be loaded into context" rules out the easy way:** putting every skill in the system prompt. Only the catalog goes up front. The tests check that a weather question sends none of welcome-me's instructions, even though its description is in the catalog.
+- **The header has to come out exactly as written.** A terminal Markdown renderer would turn `> Welcome to our agent!` into a quote bar and drop the `>`. Here, quote lines print as written, and piped output is untouched. Claude's notes between tool calls go to stderr as progress, so the answer itself starts with the header.
+- **The skills live in `.skills/`,** not the more common `.agents/skills/`. Both are scanned.
+- **The registry has no "documentation" skill,** despite the example in the brief. I picked `changelog-generator`, which works on the repo's own git history, and `internal-comms`, which has resource files and so exercises the third tier of the spec.
+- **It must be Sonnet.** The default is `claude-sonnet-5-5`. `--model` or `MINI_AGENT_MODEL` can override it.
+
+## How it uses Claude's API
+
+`src/agent.ts` is a hand-written tool loop on the official TypeScript SDK, so every step is visible:
+- Each turn is streamed with `client.messages.stream()`, which lets the terminal show Claude thinking and writing live. `finalMessage()` gives the full reply.
+- It handles the stop reasons `tool_use`, `pause_turn`, `max_tokens` and `refusal`. All tool results from one turn go back together in one message, and a failed tool goes back as `is_error` so Claude can recover from it.
+- Thinking is adaptive, with `display: "summarized"`. On Sonnet 5.5, the short notes between tool calls come back as thinking, and by default that thinking is empty. Summaries are what the progress lines show.
+- Effort is `medium`, the recommended level for agentic coding on Sonnet 5.5. `max_tokens` is 64k, because thinking counts toward it.
+- The system prompt and the growing conversation are cached, so each turn re-reads earlier turns cheaply.
+- Tool input streams eagerly and is validated with zod before a tool runs. Input that doesn't match comes back to Claude as an `INVALID_JSON` error.
+- The conversation is only ever appended to. If a question fails, or you stop it with Ctrl+C, the conversation goes back to how it was before.
+
+## The tools
+
+The agent is read-only. It can look at and search the project, but not change it, which keeps it small and safe to run on anyone's machine. When a task needs an edit, it tells you what to change.
+
+- **`read_file`**
+  - Returns numbered lines, 2000 at a time, with a note saying where to continue.
+  - A missing file gets "did you mean…", with close names in the same folder or the same name elsewhere in the project.
+  - Re-reading an unchanged file returns a short note instead of the whole file again.
+  - It refuses binary files, files outside the project, and files that may hold secrets (`.env`, private keys).
+  - This is also the tool that activates skills.
+- **`read_directory`** lists one folder.
+- **`git`** runs read-only git commands: `log`, `show`, `diff`, `grep`, `ls-files` and a few more. Options that write files or start programs are refused.
 
 ## Code
 
 ```
-src/skills.ts      discovery, validation, catalog, activation content
-src/tools.ts       activate_skill, list_files, read_file, read-only git; path sandbox
-src/agent.ts       the tool loop and the system prompt
-src/cli.ts         argument parsing, one-shot and interactive modes, error messages
-src/live-check.ts  runs the example prompts against the real API and checks the outcome
-test/              unit tests with a scripted stand-in for Claude
-.skills/           welcome-me, changelog-generator, internal-comms
+src/skills.ts   discovery, validation, catalog
+src/tools.ts    read_file, read_directory, git; skill activation; what the model may read
+src/agent.ts    the tool loop and the system prompt
+src/cli.ts      flags, one-shot and interactive modes, error messages
+src/ui.ts       the terminal: progress on stderr, the answer on stdout
+test/           tests that run the real SDK against a local fake of the Messages API
+.skills/        welcome-me, changelog-generator, internal-comms
 ```
-
-How it uses the Claude API:
-- The tool loop is written by hand (`src/agent.ts`), so it's easy to follow:
-  - It handles `tool_use`, `pause_turn`, `refusal` and `max_tokens`.
-  - All tool results from one turn go back in one message.
-  - A failed tool call goes back as `is_error`, so the model can recover from it.
-- Tool schemas use `strict: true`, so tool inputs always match their schema.
-- Effort is `medium`, which suits an agent loop on Sonnet.
-- The request opts into server-side fallback (`fallbacks: "default"`). If a safety classifier declines a request, the API retries it on a fallback model instead of failing the turn.
-
-The agent can't change anything: the file tools are read-only and git is limited to read-only subcommands. Paths outside the project are refused, and so are files like `.env` and private keys.
 
 ## Tests
 
 ```sh
-npm test            # 19 unit tests, no API key needed
+npm test            # 31 tests, no API key needed
 npm run typecheck   # src and tests
-npm run live-check  # the example prompts against the real API (uses your key)
 ```
 
-The unit tests drive the real agent loop with a scripted stand-in for Claude. Each step checks the request the agent sent, then returns the next reply. They cover:
-- the welcome-me flow end to end;
-- the weather prompt never carrying the skill body;
-- resources staying out of reach until activation;
-- project/user precedence;
-- lenient validation;
-- the path sandbox, for files and for git output;
-- the read-only git rules.
+The tests start a small local server that speaks the Messages API's streaming format and point the real SDK at it. They cover:
+- the welcome-me flow, where the catalog carries no instructions, they arrive only after the `SKILL.md` read, and the answer starts with the header;
+- the weather prompt, where no skill is activated;
+- `/skill`, follow-up questions, rollback after an API error or Ctrl+C, refusals, `max_tokens`, and the exact request settings;
+- discovery, precedence and validation;
+- `read_file` windows, suggestions and refusals, and skill files staying closed in both `read_file` and git;
+- the terminal rendering.
 
 ## Time spent
 
-About 40 minutes from reading the assignment to pushing this repo, working with Claude Code.
+About 3.5 hours in all:
+- About 40 minutes for a first working version.
+- About 3 hours rebuilding it after reading Command Code's docs and registry more closely. That covered activation through `read_file`, the terminal UI, code search, and tests against a fake API.
 
 ## Challenges
 
-- **Deciding what "loaded into context" means in practice.** The catalog has to say enough for the model to pick welcome-me from a loose prompt like "new to this project what should i do", while the instructions themselves stay out until activation. Most of the welcome-me wording is about making the description match how people actually phrase that question.
-- **Making the header reliable.** It isn't enough for the skill to say "start with this line". The loop also has to keep the model's in-between text out of the final answer. And the instruction has to forbid anything before the header, including a greeting or a code fence.
-- **Keeping skills honest about context.** A naive `read_file` tool would let the model read `.skills/*/SKILL.md` directly and skip activation entirely. Closing that gap made the sandbox and the activation tool depend on each other.
+- **Matching without keyword rules.** The spec leaves the choice of skill to the model, so the description does all the work. welcome-me's description is written for how people actually ask, like "new to this project what should i do", and not just "onboarding".
+- **Activation by reading a file, without back doors.** My first version used a dedicated `activate_skill` tool. Activating through `read_file` is simpler and closer to the spec, but it opened other routes: a skill's resource files, and git history that contains the skill. Both now stay closed until the skill is active.
+- **Sonnet 5.5 going quiet.** Its notes between tool calls arrive as thinking, which is empty by default, so the terminal showed nothing while it worked. Asking for summarized thinking turned those notes into the live progress lines.
+- **Printing the header exactly.** Making answers look good in a terminal and printing `> Welcome to our agent!` exactly as written pull in opposite directions, so quote lines are the one thing the renderer leaves alone.
 
 ## How AI was used
 
-Built with Claude Code. I used it to read the spec and the registry, write the code and tests, and check the gotchas above. The design decisions are listed in the sections above.
+Built with Claude Code. I set the direction: follow the spec's file-read activation, make the CLI feel right, and keep the agent small. Claude Code researched the spec and the registry with me, wrote most of the code and tests, and checked each API setting against the current Claude docs. Every change went in with tests that run it against the fake API.
 
 ## Skills and licenses
 

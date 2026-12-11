@@ -306,7 +306,7 @@ export function printSkills(
 		lines.push(
 			`  ${mark} ${quote.bold(skill.name.padEnd(pad))}  ${oneLine(skill.description, process.stdout.columns ? process.stdout.columns - pad - 8 : 100)}`,
 			chalk.dim(
-				`${' '.repeat(pad + 6)}${shortPath(skill.location, root)}${loaded ? ' · loaded' : ''}`,
+				`${' '.repeat(pad + 6)}${tildify(shortPath(skill.location, root))}${skill.scope === 'built-in' ? ' · built-in' : ''}${loaded ? ' · loaded' : ''}`,
 			),
 		);
 	}

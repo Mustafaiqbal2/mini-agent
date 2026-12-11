@@ -9,6 +9,7 @@
 import {readdir, readFile} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {parse as parseYaml} from 'yaml';
 
 export type Skill = {
@@ -18,8 +19,13 @@ export type Skill = {
 	location: string;
 	/** Absolute path of the skill's folder. */
 	dir: string;
-	scope: 'project' | 'user';
+	scope: 'project' | 'user' | 'built-in';
 };
+
+/** The skills that ship with mini-agent (its own .skills/ folder), so they work in any project. */
+export const BUILT_IN_SKILLS = fileURLToPath(
+	new URL('../.skills', import.meta.url),
+);
 
 export type Diagnostic = {
 	level: 'warning' | 'error';
@@ -29,23 +35,37 @@ export type Diagnostic = {
 
 export type SkillSet = {skills: Skill[]; diagnostics: Diagnostic[]};
 
-/** Where skills live, highest priority first. A project skill wins over a user skill with the same name. */
-export function skillRoots(root: string, home = os.homedir()) {
-	return [
+/**
+ * Where skills live, highest priority first: a project skill wins over a user skill
+ * with the same name, and both win over a built-in one.
+ */
+export function skillRoots(
+	root: string,
+	home = os.homedir(),
+	builtIn = BUILT_IN_SKILLS,
+) {
+	const roots: {dir: string; scope: Skill['scope']}[] = [
 		{dir: path.join(root, '.skills'), scope: 'project'},
 		{dir: path.join(root, '.agents', 'skills'), scope: 'project'},
 		{dir: path.join(home, '.agents', 'skills'), scope: 'user'},
-	] as const;
+		{dir: builtIn, scope: 'built-in'},
+	];
+	// Run in mini-agent's own folder, its built-in skills are that project's skills.
+	return roots.filter(
+		(r, i) =>
+			!roots.slice(0, i).some(e => path.relative(e.dir, r.dir) === ''),
+	);
 }
 
 export async function discoverSkills(
 	root: string,
 	home = os.homedir(),
+	builtIn = BUILT_IN_SKILLS,
 ): Promise<SkillSet> {
 	const skills = new Map<string, Skill>();
 	const diagnostics: Diagnostic[] = [];
 
-	for (const {dir, scope} of skillRoots(root, home)) {
+	for (const {dir, scope} of skillRoots(root, home, builtIn)) {
 		for (const file of await findSkillFiles(dir)) {
 			const parsed = await parseSkillFile(file);
 			diagnostics.push(...parsed.diagnostics);
