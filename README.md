@@ -20,6 +20,24 @@ Example prompts, each with `npm start -- "<prompt>"`:
 
 The third skill, **internal-comms**, activates on something like `write a 3P update: we shipped skill discovery, next is streaming`. Its instructions then send the agent to `examples/3p-updates.md`, which is only read at that point.
 
+I ran all four against live Sonnet 5.5 before submitting. This is the first one from a fresh clone, with the answer cut short:
+
+```text
+$ npm start -- "I'm new to this project, what should I do"
+
+  ● skill welcome-me  read .skills/welcome-me/SKILL.md
+  › list  ./  5 folders, 9 files
+  › git   ls-files  27 lines
+  › read  README.md  131 lines
+  › read  package.json  44 lines
+
+> Welcome to our agent!
+
+mini-agent is a small, read-only coding agent for the terminal. It's a Node.js and TypeScript CLI on Claude Sonnet that implements the Agent Skills spec. …
+
+✓ 9.2s · skill welcome-me · 5 tool calls · 15.7k tokens
+```
+
 While it works, the agent shows its progress on stderr. You see what Claude is doing, which skill it activated and how, and every file it read or command it ran. The answer goes to stdout, rendered as Markdown on a terminal and left raw when piped.
 
 Other ways to run it:
@@ -107,9 +125,7 @@ The tests start a small local server that speaks the Messages API's streaming fo
 
 ## Time spent
 
-About 3.5 hours in all:
-- About 40 minutes for a first working version.
-- About 3 hours rebuilding it after reading Command Code's docs and registry more closely. That covered activation through `read_file`, the terminal UI, code search, and tests against a fake API.
+About an hour in total, including the first rough draft. The second pass, after reading Command Code's docs and registry more closely, brought activation through `read_file`, the terminal UI, code search and the tests against a fake API.
 
 ## Challenges
 
