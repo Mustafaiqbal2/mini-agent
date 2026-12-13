@@ -1,6 +1,6 @@
 # mini-agent
 
-A read-only Node.js coding agent powered by Claude Sonnet 5.5. Ask about a project in plain English and watch which [Agent Skills](https://agentskills.io/specification) Claude opens. A hollow dot means a skill is available. A filled dot means its instructions are in the conversation.
+A read-only Node.js coding agent powered by Claude Sonnet 5.5. Ask about a project in plain English and watch which [Agent Skills](https://agentskills.io/specification) Claude opens. In the terminal, `○` means available and `●` means the instructions are in the conversation.
 
 ## Run it
 
@@ -26,8 +26,8 @@ Run `node dist/cli.js` and enter `/skills`. Search by name or description. Typin
 
 ![Recording of the local skill picker filtering by tour and drafting a welcome-me command](docs/skills.gif)
 
-- `--skills` prints the catalog, including where each skill came from. `-C <folder>` points the CLI at another project.
-- In a session, `/welcome-me` explicitly requests a skill. Loaded instructions stay in the conversation until `/clear` or `/exit`.
+- `--skills` prints the catalog. You may see your own skills alongside the three bundled ones. `-C <folder>` points the CLI at another project.
+- In a session, `/welcome-me` explicitly requests a skill. Loaded instructions stay in the conversation until `/clear` or `/exit`. In Git Bash, enter slash commands inside the session to avoid Windows path conversion.
 - Progress goes to stderr. Redirect stdout to save just the answer as Markdown. Use `-q` to hide progress.
 
 ## How Claude picks a skill
