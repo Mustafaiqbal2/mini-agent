@@ -185,63 +185,68 @@ describe('read_directory', () => {
 	});
 });
 
-describe('git', () => {
-	it('runs read-only commands and refuses the rest', async () => {
+describe('Git tools', () => {
+	async function repo() {
 		const {call, root} = await setup();
 		const git = (...args: string[]) =>
-			execFileSync('git', ['-c', 'core.autocrlf=false', ...args], {
-				cwd: root,
-				stdio: 'pipe',
-			});
+			execFileSync(
+				'git',
+				[
+					'-c',
+					'core.autocrlf=false',
+					'-c',
+					'user.name=t',
+					'-c',
+					'user.email=t@t',
+					'-c',
+					'commit.gpgSign=false',
+					...args,
+				],
+				{cwd: root, stdio: 'pipe'},
+			);
 		git('init', '-q');
-		git('add', '.');
-		git(
-			'-c',
-			'user.name=t',
-			'-c',
-			'user.email=t@t',
-			'commit',
-			'-qm',
-			'First commit',
-		);
+		git('add', 'notes.txt');
+		git('commit', '-qm', 'Add notes');
+		git('add', '.skills');
+		git('commit', '-qm', 'Add demo skill');
+		return call;
+	}
 
-		expect((await call('git', {args: ['log', '--format=%s']})).text).toBe(
-			'First commit\n',
-		);
-		expect((await call('git', {args: ['push']})).text).toMatch(
-			/not allowed/,
-		);
-		expect(
-			(await call('git', {args: ['diff', '--output=x']})).text,
-		).toMatch(/not allowed/);
+	it('includes skill-only commits in the changelog without any patches', async () => {
+		const call = await repo();
+		const {text} = await call('git_log', {});
+		expect(text).toContain('Add demo skill');
+		expect(text).toContain('Add notes');
+		expect(text).not.toContain('Do the thing.');
+		expect(text).not.toContain('line 7');
+		const recent = await call('git_log', {limit: 1});
+		expect(recent.text).toContain('Add demo skill');
+		expect(recent.text).not.toContain('Add notes');
+	});
 
-		// git grep searches the code; it can't be made to open a program.
-		expect((await call('git', {args: ['grep', '-n', 'line 7']})).text).toBe(
-			'notes.txt:7:line 7\n',
-		);
+	it('finds tracked files by literal text and leaves skills to read_file', async () => {
+		const call = await repo();
+		expect((await call('find_files', {})).text.trim()).toBe('notes.txt');
 		expect(
-			(await call('git', {args: ['grep', 'nothing-like-this']})).text,
-		).toBe('No matches.');
-		for (const pager of ['-Ovim', '-iO', '--open-files-in-pager=vim']) {
-			expect(
-				(await call('git', {args: ['grep', pager, 'line']})).text,
-			).toMatch(/not allowed/);
+			(await call('find_files', {containing: 'line 7'})).text.trim(),
+		).toBe('notes.txt');
+		for (const containing of ['Do the thing.', 'line .*', '--help']) {
+			expect((await call('find_files', {containing})).text).toBe(
+				'No matches.',
+			);
 		}
-
-		// A skill that isn't active stays out of git's output too.
-		const show = await call('git', {args: ['show', 'HEAD']});
-		expect(show.text).toContain('+line 7');
-		expect(show.text).not.toContain('Do the thing.');
-		expect((await call('git', {args: ['grep', 'Do the thing']})).text).toBe(
+		await call('read_file', {file_path: '.skills/demo/SKILL.md'});
+		expect((await call('find_files', {containing: 'Example.'})).text).toBe(
 			'No matches.',
 		);
-		expect(
-			(await call('git', {args: ['show', 'HEAD:.skills/demo/SKILL.md']}))
-				.text,
-		).toMatch(/holds the demo skill/);
-		await call('read_file', {file_path: '.skills/demo/SKILL.md'});
-		expect(
-			(await call('git', {args: ['grep', '-l', 'Do the thing']})).text,
-		).toBe('.skills/demo/SKILL.md\n');
+	});
+
+	it('accepts no raw Git commands or flags', async () => {
+		const {call} = await setup();
+		expect((await call('git', {args: ['show', 'HEAD']})).error).toBe(true);
+		expect((await call('git_log', {args: ['--patch']})).error).toBe(true);
+		expect((await call('find_files', {args: ['--no-index']})).error).toBe(
+			true,
+		);
 	});
 });

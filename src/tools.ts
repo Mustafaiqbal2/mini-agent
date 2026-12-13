@@ -1,11 +1,5 @@
-// The model's tools. All three are read-only: the agent can look at the project,
-// search it and read its git history, but it can't change anything.
-//
-// A skill is activated the simple way the spec describes: the model reads its
-// SKILL.md with read_file, using the location from the catalog. The harness only
-// notices that read, to show it, to list the skill's other files and to avoid
-// loading the same instructions twice. Until then the skill's other files stay
-// closed, and git leaves its folder out, so nothing of it reaches the context.
+// read_file is the only tool that returns file contents. The other tools
+// list paths or summarize Git history, so a search cannot activate a skill.
 
 import {execFile} from 'node:child_process';
 import {readdir, readFile, stat} from 'node:fs/promises';
@@ -51,29 +45,22 @@ const ReadDirectory = z.object({
 		),
 });
 
-const Git = z.object({
-	args: z
-		.array(z.string())
+const GitLog = z.strictObject({
+	limit: z
+		.number()
+		.int()
 		.min(1)
-		.describe('Arguments after `git`, e.g. ["log", "--oneline", "-20"].'),
+		.max(100)
+		.optional()
+		.describe('Number of recent commits. Default 20.'),
 });
-
-const GIT_READ_ONLY = new Set([
-	'log',
-	'show',
-	'diff',
-	'status',
-	'shortlog',
-	'describe',
-	'rev-parse',
-	'ls-files',
-	'blame',
-	'for-each-ref',
-	'grep',
-]);
-
-/** Commands that can print the contents of files, so inactive skills are left out of them. */
-const SHOWS_CONTENT = new Set(['log', 'show', 'diff', 'grep']);
+const FindFiles = z.strictObject({
+	containing: z
+		.string()
+		.min(1)
+		.optional()
+		.describe('Only return paths of files containing this literal text.'),
+});
 
 const TOOLS = {
 	read_file: {
@@ -85,9 +72,15 @@ const TOOLS = {
 		description:
 			'List the folders and files in one folder (not recursive).',
 	},
-	git: {
-		schema: Git,
-		description: `Run a read-only git command in the project: ${[...GIT_READ_ONLY].join(', ')}. Search the code with ["grep", "-n", "pattern"], find files with ["ls-files", "*name*"], and list tags with ["describe", "--tags"].`,
+	git_log: {
+		schema: GitLog,
+		description:
+			'List recent commits in this project with dates, tags and subjects. Use for changelogs.',
+	},
+	find_files: {
+		schema: FindFiles,
+		description:
+			'List Git-tracked project files, optionally searching their contents. Returns paths only. For skills, use the catalog instead.',
 	},
 };
 
@@ -96,7 +89,8 @@ type ToolName = keyof typeof TOOLS;
 const KIND: Record<ToolName, ToolEvent['kind']> = {
 	read_file: 'read',
 	read_directory: 'list',
-	git: 'git',
+	git_log: 'git',
+	find_files: 'git',
 };
 
 /** Tool definitions for the Messages API, with JSON Schemas generated from the zod schemas. */
@@ -215,8 +209,10 @@ export class Toolbox {
 				return this.readDirectory(
 					input as z.infer<typeof ReadDirectory>,
 				);
-			case 'git':
-				return this.git(input as z.infer<typeof Git>);
+			case 'git_log':
+				return this.gitLog(input as z.infer<typeof GitLog>);
+			case 'find_files':
+				return this.findFiles(input as z.infer<typeof FindFiles>);
 		}
 	}
 
@@ -346,48 +342,44 @@ export class Toolbox {
 		};
 	}
 
-	private async git({args}: z.infer<typeof Git>) {
-		const [command] = args;
-		if (!GIT_READ_ONLY.has(command!)) {
-			throw new ToolError(
-				`git ${command} is not allowed. Read-only commands: ${[...GIT_READ_ONLY].join(', ')}.`,
-			);
-		}
-		// These options write files, run programs or read outside the repository.
-		// (-O, or --open-files-in-pager, makes git grep start a program.)
-		const unsafe = args.find(
-			arg =>
-				/^--(output|ext-diff|no-index|exec|contents|open-files-in-pager)\b/.test(
-					arg,
-				) ||
-				(command === 'grep' && /^-[^-]*O/.test(arg)),
-		);
-		if (unsafe) throw new ToolError(`The ${unsafe} option is not allowed.`);
+	private gitLog({limit = 20}: z.infer<typeof GitLog>) {
+		// Keep commits that only touched skills. No patches or file bodies.
+		return this.git([
+			'log',
+			'--no-patch',
+			'--format=%h %as%d %s',
+			'-n',
+			String(limit),
+			'--',
+			'.',
+		]);
+	}
 
-		// A skill that isn't active must not reach the context through git either
-		// (`git show` of the commit that added it, `git log -p`, `git grep`).
-		const hidden = this.skills
-			.filter(s => !this.active.has(s.name) && isInside(this.root, s.dir))
-			.map(s => ({name: s.name, dir: shortPath(s.dir, this.root)}));
-		const named = hidden.find(({dir}) =>
-			args.slice(1).some(arg => arg.replace(/\\/g, '/').includes(dir)),
-		);
-		if (named) {
-			throw new ToolError(
-				`${named.dir} holds the ${named.name} skill. Read its SKILL.md with read_file first, if the task calls for that skill.`,
-			);
-		}
-		// (--follow takes exactly one path, which the check above has already vetted.)
-		const excludes =
-			SHOWS_CONTENT.has(command!) && !args.includes('--follow')
-				? hidden.map(({dir}) => `:(exclude)${dir}`)
-				: [];
-		if (excludes.length && !args.includes('--')) excludes.unshift('--');
+	private findFiles({containing}: z.infer<typeof FindFiles>) {
+		const args = containing
+			? ['grep', '--no-textconv', '-IlF', '-e', containing]
+			: ['ls-files'];
+		return this.git([
+			...args,
+			'--',
+			'.',
+			':(exclude).skills',
+			':(exclude).agents/skills',
+		]);
+	}
 
+	private async git(args: string[]) {
 		try {
 			const {stdout} = await promisify(execFile)(
 				'git',
-				['--no-pager', '-c', 'color.ui=never', ...args, ...excludes],
+				[
+					'--no-pager',
+					'-c',
+					'color.ui=never',
+					'-c',
+					'core.quotepath=false',
+					...args,
+				],
 				{cwd: this.root, timeout: 15_000, maxBuffer: 8 * 1024 * 1024},
 			);
 			const output =
@@ -406,7 +398,7 @@ export class Toolbox {
 				message: string;
 			};
 			// git grep exits with 1, and says nothing, when nothing matches.
-			if (command === 'grep' && code === 1 && !stderr?.trim()) {
+			if (args[0] === 'grep' && code === 1 && !stderr?.trim()) {
 				return {content: 'No matches.', detail: 'no matches'};
 			}
 			throw new ToolError((stderr || message).trim());
@@ -544,11 +536,19 @@ function describe(name: ToolName, input: unknown, root: string): ToolEvent {
 				target: target === '.' ? './' : `${target}/`,
 			};
 		}
-		case 'git':
+		case 'git_log': {
+			const {limit = 20} = input as z.infer<typeof GitLog>;
+			return {type: 'tool', kind: 'git', target: `log -${limit}`};
+		}
+		case 'find_files': {
+			const {containing} = input as z.infer<typeof FindFiles>;
 			return {
 				type: 'tool',
 				kind: 'git',
-				target: (input as z.infer<typeof Git>).args.join(' '),
+				target: containing
+					? `grep -lF ${JSON.stringify(containing)}`
+					: 'ls-files',
 			};
+		}
 	}
 }
