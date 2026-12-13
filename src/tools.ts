@@ -2,14 +2,18 @@
 // list paths or summarize Git history, so a search cannot activate a skill.
 
 import {execFile} from 'node:child_process';
-import {readdir, readFile, stat} from 'node:fs/promises';
+import {readdir, readFile, realpath, stat} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {promisify} from 'node:util';
 import type Anthropic from '@anthropic-ai/sdk';
-import {distance} from 'fastest-levenshtein';
 import {z} from 'zod';
-import {shortPath, skillContent, type Skill} from './skills.js';
+import {
+	PROJECT_SKILL_DIRS,
+	shortPath,
+	skillContent,
+	type Skill,
+} from './skills.js';
 
 const MAX_LINES = 2000;
 const MAX_LINE_CHARS = 2000;
@@ -221,7 +225,7 @@ export class Toolbox {
 		offset = 1,
 		limit = MAX_LINES,
 	}: z.infer<typeof ReadFile>) {
-		const file = this.resolve(file_path);
+		const file = await this.resolve(file_path);
 		const shown = shortPath(file, this.root);
 		const skill = this.skills.find(
 			s => path.relative(s.location, file) === '',
@@ -232,11 +236,12 @@ export class Toolbox {
 				detail: 'already active',
 			};
 		}
-		const info = await stat(file).catch(() => undefined);
-		if (!info) throw new ToolError(await this.notFound(file));
-		if (info.isDirectory()) {
+		const info = await stat(file);
+		if (!info.isFile()) {
 			throw new ToolError(
-				`${shown} is a folder. Use read_directory to list it.`,
+				info.isDirectory()
+					? `${shown} is a folder. Use read_directory to list it.`
+					: `${shown} is not a regular file.`,
 			);
 		}
 		if (info.size > (skill ? MAX_OUTPUT_BYTES : MAX_FILE_BYTES)) {
@@ -308,7 +313,7 @@ export class Toolbox {
 	}
 
 	private async readDirectory({path: dir}: z.infer<typeof ReadDirectory>) {
-		const folder = this.resolve(dir);
+		const folder = await this.resolve(dir);
 		const shown = shortPath(folder, this.root);
 		const entries = await readdir(folder, {withFileTypes: true}).catch(
 			error => {
@@ -320,7 +325,9 @@ export class Toolbox {
 			},
 		);
 
-		const visible = entries.filter(e => e.name !== '.git');
+		const visible = entries.filter(
+			e => e.name !== '.git' && !SECRETS.test(e.name),
+		);
 		const folders = visible
 			.filter(e => e.isDirectory())
 			.map(e => `${e.name}/`)
@@ -363,8 +370,7 @@ export class Toolbox {
 			...args,
 			'--',
 			'.',
-			':(exclude).skills',
-			':(exclude).agents/skills',
+			...PROJECT_SKILL_DIRS.map(dir => `:(exclude)${dir}`),
 		]);
 	}
 
@@ -405,95 +411,60 @@ export class Toolbox {
 		}
 	}
 
-	/** Inside the project or a skill folder, and never a file that may hold secrets. */
-	private resolve(input: string): string {
+	/** Apply the same boundary to file reads, directory listings and explicit skills. */
+	private async resolve(input: string): Promise<string> {
 		const file = path.resolve(
 			this.root,
 			input.replace(/^~(?=$|[\\/])/, os.homedir()),
 		);
-		const allowed = [this.root, ...this.skills.map(s => s.dir)];
-		if (!allowed.some(dir => isInside(dir, file))) {
+		const shown = shortPath(file, this.root);
+		const owner = this.skills.find(s => isInside(s.dir, file));
+		if (!owner && !isInside(this.root, file)) {
 			throw new ToolError(
 				`${input} is outside the project, so it can't be read.`,
 			);
 		}
-		if (SECRETS.test(path.basename(file))) {
+		if (
+			SECRETS.test(path.basename(file)) ||
+			file.split(path.sep).some(part => part.toLowerCase() === '.git')
+		) {
 			throw new ToolError(
-				`${shortPath(file, this.root)} may hold secrets, so it is not read.`,
+				`${shown} may hold secrets, so it is not read.`,
 			);
 		}
-		const owner = this.skills.find(s => isInside(s.dir, file));
+		if (
+			!owner &&
+			PROJECT_SKILL_DIRS.some(dir =>
+				isInside(path.join(this.root, dir), file),
+			)
+		) {
+			throw new ToolError(
+				`${shown} is not part of a skill in the catalog.`,
+			);
+		}
 		if (
 			owner &&
 			!this.active.has(owner.name) &&
 			path.relative(owner.location, file) !== ''
 		) {
 			throw new ToolError(
-				`${shortPath(file, this.root)} belongs to the ${owner.name} skill. Read ${shortPath(owner.location, this.root)} first, if the task calls for that skill.`,
+				`${shown} belongs to the ${owner.name} skill. Read ${shortPath(owner.location, this.root)} first, if the task calls for that skill.`,
 			);
 		}
-		return file;
-	}
 
-	/** "Did you mean …?": a close name in the same folder, or the same name elsewhere in the project. */
-	private async notFound(file: string): Promise<string> {
-		const shown = shortPath(file, this.root);
-		const dir = path.dirname(file);
-		const wanted = path.basename(file).toLowerCase();
-		const names = await readdir(dir).catch(() => undefined);
-
-		let close = (names ?? [])
-			.filter(name => {
-				const lower = name.toLowerCase();
-				return (
-					distance(lower, wanted) <= 2 ||
-					lower.startsWith(wanted.replace(/\.[^.]*$/, '') + '.')
-				);
-			})
-			.slice(0, 3)
-			.map(name => path.join(dir, name));
-		if (!close.length && isInside(this.root, file)) {
-			close = await findByName(this.root, wanted);
+		const target = await realpath(file).catch(() => undefined);
+		if (!target)
+			throw new ToolError(
+				`Cannot open ${shown}. Try read_directory or find_files.`,
+			);
+		// A link (including a Windows junction) can bypass the path checks above.
+		if (path.relative(file, target) !== '') {
+			throw new ToolError(
+				`${shown} points through a link. Use the original path.`,
+			);
 		}
-
-		if (close.length) {
-			const paths = close.map(found => shortPath(found, this.root));
-			return `${shown} does not exist. Did you mean ${paths.join(', ')}?`;
-		}
-		return names
-			? `${shown} does not exist.`
-			: `${shown} does not exist, and neither does its folder.`;
+		return target;
 	}
-}
-
-const UNSEARCHED = new Set([
-	'.git',
-	'node_modules',
-	'dist',
-	'build',
-	'coverage',
-]);
-
-/** Up to 3 files called `name` (any case), nearest first. Gives up after 2000 folders. */
-async function findByName(root: string, name: string): Promise<string[]> {
-	const found: string[] = [];
-	const queue = [root];
-	for (let visited = 0; queue.length && visited < 2000; visited++) {
-		const entries = await readdir(queue[0]!, {withFileTypes: true}).catch(
-			() => [],
-		);
-		const dir = queue.shift()!;
-		for (const entry of entries) {
-			const full = path.join(dir, entry.name);
-			if (entry.isDirectory()) {
-				if (!UNSEARCHED.has(entry.name)) queue.push(full);
-			} else if (entry.name.toLowerCase() === name) {
-				found.push(full);
-				if (found.length === 3) return found;
-			}
-		}
-	}
-	return found;
 }
 
 function count(n: number, noun: string): string {

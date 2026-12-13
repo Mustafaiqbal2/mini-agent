@@ -6,7 +6,7 @@
 //   2. SKILL.md  - the model reads it with read_file when a task matches (see tools.ts);
 //   3. resources - files next to SKILL.md, read only when the instructions point to them.
 
-import {readdir, readFile} from 'node:fs/promises';
+import {readdir, readFile, realpath} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -26,6 +26,7 @@ export type Skill = {
 export const BUILT_IN_SKILLS = fileURLToPath(
 	new URL('../.skills', import.meta.url),
 );
+export const PROJECT_SKILL_DIRS = ['.skills', '.agents/skills'];
 
 export type Diagnostic = {
 	level: 'warning' | 'error';
@@ -45,8 +46,10 @@ export function skillRoots(
 	builtIn = BUILT_IN_SKILLS,
 ) {
 	const roots: {dir: string; scope: Skill['scope']}[] = [
-		{dir: path.join(root, '.skills'), scope: 'project'},
-		{dir: path.join(root, '.agents', 'skills'), scope: 'project'},
+		...PROJECT_SKILL_DIRS.map(dir => ({
+			dir: path.join(root, dir),
+			scope: 'project' as const,
+		})),
 		{dir: path.join(home, '.agents', 'skills'), scope: 'user'},
 		{dir: builtIn, scope: 'built-in'},
 	];
@@ -66,6 +69,17 @@ export async function discoverSkills(
 	const diagnostics: Diagnostic[] = [];
 
 	for (const {dir, scope} of skillRoots(root, home, builtIn)) {
+		// readdir skips links below this root. Check the root itself before scanning.
+		const target = await realpath(dir).catch(() => undefined);
+		if (!target) continue;
+		if (path.relative(dir, target) !== '') {
+			diagnostics.push({
+				level: 'error',
+				location: dir,
+				message: 'skill folder points through a link',
+			});
+			continue;
+		}
 		for (const file of await findSkillFiles(dir)) {
 			const parsed = await parseSkillFile(file);
 			diagnostics.push(...parsed.diagnostics);

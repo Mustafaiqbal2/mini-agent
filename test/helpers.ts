@@ -1,4 +1,4 @@
-import {mkdir, mkdtemp, rm, writeFile} from 'node:fs/promises';
+import {mkdir, mkdtemp, realpath, rm, writeFile} from 'node:fs/promises';
 import http from 'node:http';
 import type {AddressInfo} from 'node:net';
 import os from 'node:os';
@@ -14,7 +14,7 @@ afterEach(async () => {
 export async function tempDir(): Promise<string> {
 	const dir = await mkdtemp(path.join(os.tmpdir(), 'mini-agent-'));
 	cleanups.push(() => rm(dir, {recursive: true, force: true}));
-	return dir;
+	return realpath(dir);
 }
 
 export async function writeSkill(

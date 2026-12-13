@@ -1,4 +1,4 @@
-import {writeFile} from 'node:fs/promises';
+import {symlink, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {describe, expect, it} from 'vitest';
@@ -23,6 +23,22 @@ describe('the bundled skills', () => {
 });
 
 describe('discoverSkills', () => {
+	it('skips linked skill roots instead of advertising files that cannot be opened', async () => {
+		const root = await tempDir();
+		const outside = await tempDir();
+		await writeSkill(outside, 'other', 'name: other\ndescription: Other.');
+		await symlink(outside, path.join(root, '.skills'), 'junction');
+		const {skills, diagnostics} = await discoverSkills(
+			root,
+			await tempDir(),
+			await tempDir(),
+		);
+		expect(skills).toEqual([]);
+		expect(diagnostics).toMatchObject([
+			{location: path.join(root, '.skills')},
+		]);
+	});
+
 	it('looks in .skills/, .agents/skills/ and ~/.agents/skills/, and a project skill wins', async () => {
 		const root = await tempDir();
 		const home = await tempDir();

@@ -1,5 +1,5 @@
 import {execFileSync} from 'node:child_process';
-import {mkdir, writeFile} from 'node:fs/promises';
+import {mkdir, symlink, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import type Anthropic from '@anthropic-ai/sdk';
 import {describe, expect, it} from 'vitest';
@@ -59,6 +59,16 @@ describe('read_file', () => {
 		expect(events.at(-1)).toMatchObject({detail: 'lines 9-10 of 10'});
 	});
 
+	it('reuses a file window without losing a different window', async () => {
+		const {call} = await setup();
+		const first = {file_path: 'notes.txt', limit: 2};
+		await call('read_file', first);
+		expect((await call('read_file', first)).text).not.toContain('line 1');
+		expect((await call('read_file', {...first, offset: 3})).text).toContain(
+			'line 3',
+		);
+	});
+
 	it('activates a skill when the model reads its SKILL.md, once', async () => {
 		const {call, toolbox, events} = await setup();
 		const first = await call('read_file', {
@@ -108,6 +118,20 @@ describe('read_file', () => {
 		).toBe(true);
 	});
 
+	it('reports oversized instructions instead of silently activating a partial skill', async () => {
+		const {call, root, toolbox} = await setup();
+		await writeFile(
+			path.join(root, '.skills/demo/SKILL.md'),
+			'x'.repeat(130 * 1024),
+		);
+		const result = await call('read_file', {
+			file_path: '.skills/demo/SKILL.md',
+		});
+		expect(result.error).toBe(true);
+		expect(result.text).toContain('too large');
+		expect(toolbox.active.size).toBe(0);
+	});
+
 	it("keeps a skill's other files closed until its SKILL.md is read", async () => {
 		const {call} = await setup();
 		expect(
@@ -128,25 +152,49 @@ describe('read_file', () => {
 		).toContain('Example.');
 	});
 
-	it('suggests a close name when a file does not exist', async () => {
+	it('tells the model how to find a missing file', async () => {
 		const {call} = await setup();
 		const result = await call('read_file', {file_path: 'note.txt'});
-		expect(result).toEqual({
-			error: true,
-			text: 'note.txt does not exist. Did you mean notes.txt?',
-		});
+		expect(result.error).toBe(true);
+		expect(result.text).toContain('note.txt');
+		expect(result.text).toContain('find_files');
 	});
 
-	it('finds a file of the same name elsewhere in the project', async () => {
+	it('keeps links from exposing outside files or inactive resources', async () => {
 		const {call, root} = await setup();
-		await mkdir(path.join(root, 'src/lib'), {recursive: true});
-		await writeFile(path.join(root, 'src/lib/agent.ts'), 'export {};');
-		expect((await call('read_file', {file_path: 'agent.ts'})).text).toBe(
-			'agent.ts does not exist. Did you mean src/lib/agent.ts?',
+		const outside = await tempDir();
+		await writeFile(path.join(outside, 'one.md'), 'Outside');
+		await symlink(outside, path.join(root, 'outside'), 'junction');
+		await symlink(
+			path.join(root, '.skills/demo/examples'),
+			path.join(root, 'alias'),
+			'junction',
 		);
-		expect(
-			(await call('read_file', {file_path: 'lib/agent.ts'})).text,
-		).toBe('lib/agent.ts does not exist. Did you mean src/lib/agent.ts?');
+		for (const dir of ['outside', 'alias']) {
+			expect(
+				(await call('read_file', {file_path: `${dir}/one.md`})).error,
+			).toBe(true);
+			expect((await call('read_directory', {path: dir})).error).toBe(
+				true,
+			);
+		}
+	});
+
+	it('keeps Git internals and skills outside the catalog out of file reads', async () => {
+		const {call, root} = await setup();
+		await mkdir(path.join(root, '.git'));
+		await writeFile(path.join(root, '.git/config'), 'private');
+		await writeSkill(
+			root,
+			'.agents/skills/demo',
+			'name: demo\ndescription: Shadowed.',
+		);
+		for (const file_path of [
+			'.git/config',
+			'.agents/skills/demo/SKILL.md',
+		]) {
+			expect((await call('read_file', {file_path})).error).toBe(true);
+		}
 	});
 
 	it('refuses files outside the project and files that may hold secrets', async () => {
@@ -179,7 +227,8 @@ describe('read_file', () => {
 
 describe('read_directory', () => {
 	it('lists folders first, then files', async () => {
-		const {call} = await setup();
+		const {call, root} = await setup();
+		await writeFile(path.join(root, '.env'), 'TEST_ONLY');
 		const {text} = await call('read_directory', {path: '.'});
 		expect(text).toBe('.: 1 folder, 1 file\n.skills/\nnotes.txt');
 	});

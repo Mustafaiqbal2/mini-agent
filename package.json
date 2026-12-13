@@ -27,7 +27,6 @@
 		"chalk": "^6.0.1",
 		"cli-meow-help": "^4.0.0",
 		"cli-spinners": "^3.4.0",
-		"fastest-levenshtein": "^1.0.16",
 		"figures": "^6.1.0",
 		"log-update": "^8.0.0",
 		"meow": "^14.1.0",
