@@ -14,7 +14,7 @@
 		"build": "tsc",
 		"prepare": "tsc",
 		"start": "node dist/cli.js",
-		"test": "vitest run",
+		"test": "tsc && vitest run",
 		"typecheck": "tsc --noEmit -p tsconfig.test.json",
 		"format": "prettier --write src test"
 	},
@@ -24,6 +24,7 @@
 	"license": "MIT",
 	"dependencies": {
 		"@anthropic-ai/sdk": "^1.20.0",
+		"@clack/core": "^1.6.0",
 		"chalk": "^6.0.1",
 		"cli-meow-help": "^4.0.0",
 		"cli-spinners": "^3.4.0",

@@ -114,7 +114,7 @@ export const toolDefinitions: Anthropic.Tool[] = Object.entries(TOOLS).map(
 /** What the UI shows for each tool call. */
 export type ToolEvent = {
 	type: 'tool';
-	kind: 'skill' | 'read' | 'list' | 'git';
+	kind: 'skill' | 'resource' | 'read' | 'list' | 'git';
 	target: string;
 	/** What came back, in a few words: "84 lines", "3 folders, 9 files". */
 	detail?: string;
@@ -179,15 +179,20 @@ export class Toolbox {
 
 		const event = describe(name, input.data, this.root);
 		try {
-			const {content, skill, detail} = await this.dispatch(
+			const {content, skill, resource, detail} = await this.dispatch(
 				name,
 				input.data,
 			);
-			this.onEvent(
-				skill
-					? {...event, kind: 'skill', target: skill, detail}
-					: {...event, detail},
-			);
+			if (skill)
+				this.onEvent({...event, kind: 'skill', target: skill, detail});
+			else if (resource)
+				this.onEvent({
+					...event,
+					kind: 'resource',
+					target: resource,
+					detail,
+				});
+			else this.onEvent({...event, detail});
 			return result(content);
 		} catch (error) {
 			if (!(error instanceof ToolError)) throw error;
@@ -205,7 +210,12 @@ export class Toolbox {
 	private dispatch(
 		name: ToolName,
 		input: unknown,
-	): Promise<{content: string; skill?: string; detail?: string}> {
+	): Promise<{
+		content: string;
+		skill?: string;
+		resource?: string;
+		detail?: string;
+	}> {
 		switch (name) {
 			case 'read_file':
 				return this.readFile(input as z.infer<typeof ReadFile>);
@@ -225,11 +235,12 @@ export class Toolbox {
 		offset = 1,
 		limit = MAX_LINES,
 	}: z.infer<typeof ReadFile>) {
-		const file = await this.resolve(file_path);
+		const {file, owner} = await this.resolve(file_path);
 		const shown = shortPath(file, this.root);
-		const skill = this.skills.find(
-			s => path.relative(s.location, file) === '',
-		);
+		const skill =
+			owner && path.relative(owner.location, file) === ''
+				? owner
+				: undefined;
 		if (skill && this.active.has(skill.name)) {
 			return {
 				content: `The ${skill.name} skill is already active. Use its earlier instructions.`,
@@ -297,7 +308,11 @@ export class Toolbox {
 			? `lines ${offset}-${last} of ${lines.length}`
 			: count(lines.length, 'line');
 
-		return {content, detail};
+		return {
+			content,
+			detail,
+			resource: owner && `${owner.name}/${shortPath(file, owner.dir)}`,
+		};
 	}
 
 	/** /name uses the same read and deduplication as model-driven activation. */
@@ -313,7 +328,7 @@ export class Toolbox {
 	}
 
 	private async readDirectory({path: dir}: z.infer<typeof ReadDirectory>) {
-		const folder = await this.resolve(dir);
+		const {file: folder} = await this.resolve(dir);
 		const shown = shortPath(folder, this.root);
 		const entries = await readdir(folder, {withFileTypes: true}).catch(
 			error => {
@@ -412,7 +427,7 @@ export class Toolbox {
 	}
 
 	/** Apply the same boundary to file reads, directory listings and explicit skills. */
-	private async resolve(input: string): Promise<string> {
+	private async resolve(input: string) {
 		const file = path.resolve(
 			this.root,
 			input.replace(/^~(?=$|[\\/])/, os.homedir()),
@@ -463,7 +478,7 @@ export class Toolbox {
 				`${shown} points through a link. Use the original path.`,
 			);
 		}
-		return target;
+		return {file: target, owner};
 	}
 }
 

@@ -3,103 +3,155 @@
 
 import os from 'node:os';
 import path from 'node:path';
+import type {Readable, Writable} from 'node:stream';
+import {AutocompletePrompt} from '@clack/core';
 import chalk, {chalkStderr as err} from 'chalk';
 import spinners from 'cli-spinners';
 import figures, {mainSymbols} from 'figures';
 import {createLogUpdate} from 'log-update';
 import wrapAnsi from 'wrap-ansi';
 import type {AgentEvent, RunResult, Usage} from './agent.js';
-import {shortPath, type SkillSet} from './skills.js';
+import {shortPath, type Skill, type SkillSet} from './skills.js';
 
-const ACCENT = '#A699EA';
+if (process.env.NO_COLOR || process.env.TERM === 'dumb') {
+	chalk.level = err.level = 0;
+}
+
+const ACCENT = '#B19BFF';
 const accent = err.hex(ACCENT);
+const mint = err.hex('#62D9B0');
 const unicode = figures.tick === mainSymbols.tick;
 const spinner = unicode ? spinners.dots : spinners.line;
-const PREVIEW_LINES = 6;
-// Some terminals draw ✔ (U+2714) as a colour emoji; ✓ stays text.
-const TICK = unicode ? '✓' : figures.tick;
+const tick = unicode ? '✓' : figures.tick;
 
-/** One run, from the question to the answer: the steps, a live spinner, then the answer. */
+/** The dots track instructions actually delivered to Claude, including earlier turns. */
+export function skillLine(
+	skills: Skill[],
+	loaded: Set<string>,
+	columns: number,
+): string {
+	const labels = skills.map(({name}) =>
+		loaded.has(name)
+			? mint.bold(`${unicode ? '●' : '+'} ${name}`)
+			: err.dim(`${unicode ? '○' : '-'} ${name}`),
+	);
+	const size = skills.reduce((n, s) => n + s.name.length + 4, 9);
+	if (size < columns) return `  ${accent('Skills')}   ${labels.join('  ')}`;
+	const current = [...loaded].join(', ') || 'none loaded';
+	return `  ${accent('Skills')}   ${mint(oneLine(current, columns - 24))}  ${err.dim(`${loaded.size}/${skills.length}`)}`;
+}
+
 export class RunView {
 	private readonly live;
 	private readonly started = performance.now();
-	private readonly skills: string[] = [];
+	private readonly loaded: Set<string>;
+	private readonly steps: string[] = [];
 	private readonly timer?: NodeJS.Timeout;
 	private state: 'thinking' | 'writing' = 'thinking';
-	/** The streaming thinking summary, then the streaming text, shown dim under the spinner. */
 	private preview = '';
 	private frame = 0;
-	private printed = false;
 
-	constructor(private readonly quiet: boolean) {
-		this.live =
-			process.stderr.isTTY && !quiet
-				? createLogUpdate(process.stderr)
-				: undefined;
-		if (this.live) {
-			this.timer = setInterval(() => {
-				this.frame++;
-				this.render();
-			}, spinner.interval);
+	constructor(
+		private readonly quiet: boolean,
+		private readonly skills: Skill[],
+		active: string[],
+	) {
+		this.loaded = new Set(active);
+		if (!quiet && process.stderr.isTTY && process.env.TERM !== 'dumb') {
+			this.live = createLogUpdate(process.stderr);
+			this.timer = setInterval(() => this.render(), spinner.interval);
 		}
 	}
 
 	handle(event: AgentEvent): void {
+		if (this.quiet) return;
 		switch (event.type) {
 			case 'request':
-			case 'retry':
 				this.state = 'thinking';
 				this.preview = '';
 				break;
 			case 'thinking':
-				if (this.state === 'writing') this.preview = '';
-				this.state = 'thinking';
-				// An empty delta starts a new thinking block.
-				this.preview += event.delta || (this.preview ? '\n' : '');
-				break;
-			case 'text':
-				if (this.state === 'thinking') this.preview = '';
-				this.state = 'writing';
+			case 'text': {
+				const state = event.type === 'text' ? 'writing' : 'thinking';
+				if (state !== this.state || !event.delta) this.preview = '';
+				this.state = state;
 				this.preview += event.delta;
-				break;
+				return; // Paint at the spinner's frame rate, not once per token.
+			}
 			case 'narration':
-				this.preview = '';
-				this.print(
-					err.dim.italic(
-						`  ${figures.ellipsis} ${oneLine(headline(event.text), width() - 6)}`,
-					),
-				);
-				break;
-			case 'tool':
+				if (!this.live)
+					process.stderr.write(
+						`  ${figures.ellipsis} ${oneLine(headline(event.text), width() - 6)}\n`,
+					);
+				return;
+			case 'tool': {
 				if (event.kind === 'skill' && !event.error)
-					this.skills.push(event.target);
-				this.print(stepLine(event));
-				break;
+					this.loaded.add(event.target);
+				const step = stepLine(event);
+				this.steps.push(step);
+				if (!this.live) process.stderr.write(step + '\n');
+				this.preview = '';
+			}
 		}
 		this.render();
 	}
 
-	/** Prints the answer to stdout, then a one-line summary of the run. */
+	private trace(): string[] {
+		return this.skills.length
+			? [skillLine(this.skills, this.loaded, width()), ...this.steps]
+			: this.steps;
+	}
+
+	private render(): void {
+		if (!this.live) return;
+		const frame = spinner.frames[this.frame++ % spinner.frames.length];
+		const status = `  ${accent(frame)} ${this.state}  ${err.dim(this.elapsed())}`;
+		const preview =
+			this.state === 'thinking'
+				? err.dim.italic(oneLine(headline(this.preview), width() - 7))
+				: wrapAnsi(this.preview.trim(), Math.max(20, width() - 7))
+						.split('\n')
+						.slice(-4)
+						.map(line => err.dim(line))
+						.join('\n    ');
+		this.live(
+			[
+				...this.trace(),
+				status,
+				...(preview ? [`    ${preview}`] : []),
+			].join('\n'),
+		);
+	}
+
+	private stop(): void {
+		clearInterval(this.timer);
+		if (this.live) {
+			this.live.persist(this.trace().join('\n'));
+			this.live.done();
+		}
+	}
+
 	async done(result: RunResult): Promise<void> {
 		this.stop();
-		if (this.printed) await write(process.stderr, '\n');
+		if (this.live || this.steps.length) await write(process.stderr, '\n');
 		await write(process.stdout, `${styleAnswer(result.answer)}\n`);
 		if (this.quiet) return;
 
-		const skills = this.skills.length
-			? `${err.dim(this.skills.length > 1 ? 'skills' : 'skill')} ${accent(this.skills.join(', '))}`
-			: err.dim('no skill');
+		const loaded = this.loaded.size;
 		const parts = [
-			err.dim(this.elapsed()),
-			skills,
-			err.dim(
-				`${result.toolCalls} tool ${result.toolCalls === 1 ? 'call' : 'calls'}`,
-			),
-			err.dim(`${tokens(result.usage)} tokens`),
+			loaded
+				? mint(`${loaded}/${this.skills.length} skills loaded`)
+				: 'no skills loaded',
 		];
+		if (width() >= 66) {
+			const n = result.toolCalls;
+			if (n) parts.push(`${n} tool ${n === 1 ? 'call' : 'calls'}`);
+			parts.push(`${tokens(result.usage)} tokens`);
+		}
+		parts.push(this.elapsed());
 		await write(
 			process.stderr,
-			`\n${err.green(TICK)} ${parts.join(err.dim(' · '))}\n`,
+			`\n  ${mint(tick)} ${parts.join(err.dim('  ·  '))}\n`,
 		);
 	}
 
@@ -107,41 +159,8 @@ export class RunView {
 		this.stop();
 		await write(
 			process.stderr,
-			`${this.printed ? '\n' : ''}${err.red(figures.cross)} ${message}\n`,
+			`\n  ${err.red(figures.cross)} ${message}\n`,
 		);
-	}
-
-	private print(line: string): void {
-		if (this.quiet) return;
-		this.printed = true;
-		if (this.live) this.live.persist(line);
-		else process.stderr.write(`${line}\n`);
-	}
-
-	private render(): void {
-		if (!this.live) return;
-		const status = `${accent(spinner.frames[this.frame % spinner.frames.length])} ${this.state} ${err.dim(this.elapsed())}`;
-		const style = this.state === 'thinking' ? err.dim.italic : err.dim;
-		// Thinking shows as plain, compact lines; the answer keeps its layout.
-		const thinking = this.state === 'thinking';
-		const tail = (thinking ? plain(this.preview) : this.preview)
-			.trim()
-			.split('\n')
-			.filter(line => !thinking || line.trim())
-			.slice(-PREVIEW_LINES)
-			.filter((line, i, lines) => line || lines.length > 1)
-			.map(line =>
-				style(
-					`  ${figures.lineVertical} ${truncate(line, width() - 6)}`,
-				),
-			);
-		this.live([...tail, status].join('\n'));
-	}
-
-	private stop(): void {
-		clearInterval(this.timer);
-		this.live?.clear();
-		this.live?.done();
 	}
 
 	private elapsed(): string {
@@ -150,19 +169,22 @@ export class RunView {
 }
 
 function stepLine(event: Extract<AgentEvent, {type: 'tool'}>): string {
-	const label = event.kind.padEnd(5);
-	if (event.error) {
-		// "x.ts does not exist." reads better as "x.ts  does not exist." on this line.
-		const reason = event.error.startsWith(event.target)
-			? event.error.slice(event.target.length).trim()
-			: event.error;
-		return `  ${err.red(figures.cross)} ${err.dim(label)} ${event.target}  ${err.dim(oneLine(reason, width() - event.target.length - 14))}`;
-	}
-	const detail = event.detail ? `  ${err.dim(event.detail)}` : '';
-	if (event.kind === 'skill') {
-		return `  ${accent(figures.bullet)} ${accent(label)} ${accent.bold(event.target)}${detail}`;
-	}
-	return `  ${err.dim(figures.pointerSmall)} ${err.dim(label)} ${event.target}${detail}`;
+	const {kind, target, detail, error} = event;
+	if (error)
+		return `  ${err.red(figures.cross)} ${kind}  ${oneLine(error, width() - 14)}`;
+	const budget = kind === 'resource' ? 19 : 13;
+	const note =
+		detail &&
+		(!process.stderr.isTTY ||
+			target.length + detail.length + budget < width())
+			? err.dim(`  ${detail}`)
+			: '';
+	if (kind === 'skill')
+		return `  ${mint(figures.bullet)} ${mint.bold(`skill ${target}`)}${note}`;
+	if (kind === 'resource')
+		return `    ${accent('└─ resource')}  ${fitPath(target, width() - 18)}${note}`;
+	const label = process.stderr.isTTY ? oneLine(target, width() - 12) : target;
+	return `  ${err.dim(figures.pointerSmall)} ${err.dim(kind.padEnd(5))} ${label}${note}`;
 }
 
 /**
@@ -173,7 +195,7 @@ function stepLine(event: Extract<AgentEvent, {type: 'tool'}>): string {
  */
 export function styleAnswer(text: string): string {
 	if (!chalk.level || !process.stdout.isTTY) return text;
-	const columns = (process.stdout.columns || 80) - 1;
+	const columns = Math.max(1, (process.stdout.columns || 80) - 1);
 	let inFence = false;
 	const lines: string[] = [];
 	for (const line of text.split('\n')) {
@@ -189,10 +211,16 @@ export function styleAnswer(text: string): string {
 			lines.push(chalk.dim('─'.repeat(Math.min(columns, 60))));
 			continue;
 		}
-		// Wrapped lines of a list item or a quote line up under its text.
-		const hang = /^\s*(?:[-*]|\d+\.|>)\s/.exec(line)?.[0].length ?? 0;
+		// Leave the exact wording and line breaks of quotes to the skill.
+		if (/^\s*>/.test(line)) {
+			lines.push(chalk.hex(ACCENT)(line));
+			continue;
+		}
+		const hang = /^\s*(?:[-*]|\d+\.)\s/.exec(line)?.[0].length ?? 0;
 		lines.push(
-			wrapAnsi(renderLine(line), columns - hang, {trim: false})
+			wrapAnsi(renderLine(line), Math.max(1, columns - hang), {
+				trim: !line.startsWith(' '),
+			})
 				.split('\n')
 				.join(`\n${' '.repeat(hang)}`),
 		);
@@ -202,7 +230,6 @@ export function styleAnswer(text: string): string {
 
 function renderLine(line: string): string {
 	const quote = chalk.hex(ACCENT);
-	if (/^\s*>/.test(line)) return quote(line);
 	const heading = /^#{1,6}\s+(.*)$/.exec(line);
 	if (heading) return chalk.bold(inline(heading[1]!));
 	// The bullet is styled after the text, so its colour codes are never read as Markdown.
@@ -242,27 +269,27 @@ export function banner(info: {
 	root: string;
 	interactive: boolean;
 }): void {
-	const badge = err.level
-		? err.bgHex(ACCENT).black.bold(' mini-agent ')
-		: '[mini-agent]';
-	const about = [
-		`v${info.version}`,
-		info.model,
-		`${info.skills} ${info.skills === 1 ? 'skill' : 'skills'}`,
-	].join(' · ');
-	// The badge takes 13 columns and the separator 3; the folder gets what is left.
-	const where = fitPath(tildify(info.root), width() - 16 - about.length);
-	const meta = `${about} · ${where}`;
-	const lines = [`${badge} ${err.dim(meta)}`];
+	const model = info.model.replace(
+		/^(?:anthropic\/)?claude-sonnet-(\d+)[.-](\d+)$/,
+		'Claude Sonnet $1.$2',
+	);
+	const name = `${accent.bold('mini-agent')}  ${err.dim('v' + info.version)}`;
+	const count = `${info.skills} ${info.skills === 1 ? 'skill' : 'skills'}`;
+	const dir = fitPath(tildify(info.root), width() - 28);
+	const logo = process.stderr.isTTY && unicode && width() >= 54;
+	const lines = logo
+		? [
+				`  ${accent('▄▀▀▄')}${mint('▀▀▄')}  ${name}  ${err.dim('·')}  ${model}`,
+				`  ${accent('█  █')}${mint('  █')}  ${err.dim(dir)}  ${err.dim('·')}  ${count}`,
+			]
+		: [`  ${name}  ${model}`, `  ${err.dim(dir)}  ·  ${count}`];
 	if (info.interactive) {
 		lines.push(
 			'',
-			err.dim(
-				`  Ask anything about this project. ${accent('/skills')} lists the skills, ${accent('/<skill>')} runs one,`,
-			),
-			err.dim(
-				`  ${accent('/clear')} starts over, ${accent('/exit')} quits. Ctrl+C stops a running answer.`,
-			),
+			'  Ask about this project or pick a skill.',
+			width() < 48
+				? accent('  /skills    /clear    /exit')
+				: `  ${accent('/skills')} browse   ${accent('/clear')} reset   ${accent('/exit')} quit`,
 		);
 	}
 	process.stderr.write(`\n${lines.join('\n')}\n\n`);
@@ -284,46 +311,110 @@ export function diagnostics({diagnostics}: SkillSet, root: string): void {
 	if (diagnostics.length) process.stderr.write('\n');
 }
 
-/** The /skills list (and --skills): name, description, where SKILL.md lives, and which are loaded. */
+function skillPreview(skill: Skill, root: string, columns: number) {
+	const text = wrapAnsi(
+		skill.description.replace(/\s+/g, ' '),
+		Math.max(20, columns - 6),
+	);
+	return {
+		description: '    ' + text.replaceAll('\n', '\n    '),
+		location: '    ' + tildify(shortPath(skill.location, root)),
+	};
+}
+
+/** Static catalog for --skills, one-shot commands and pipes. */
 export function printSkills(
-	{skills, diagnostics: problems}: SkillSet,
+	found: SkillSet,
 	root: string,
 	active: string[] = [],
 ): void {
-	const quote = chalk.hex(ACCENT);
-	const lines: string[] = [];
-	if (skills.length === 0) {
+	const {skills} = found;
+	const name = chalk.hex(ACCENT).bold;
+	const lines = [];
+	if (!skills.length)
 		lines.push(
-			chalk.dim(
-				'  No skills found in .skills/, .agents/skills/ or ~/.agents/skills/.',
-			),
+			'  No skills found in .skills/, .agents/skills/ or ~/.agents/skills/.',
 		);
-	}
-	const pad = Math.max(...skills.map(s => s.name.length), 0);
 	for (const skill of skills) {
-		const loaded = active.includes(skill.name);
-		const mark = loaded ? quote(figures.bullet) : chalk.dim(figures.bullet);
+		const loaded = active.includes(skill.name)
+			? chalk.green('  loaded')
+			: '';
+		const {description, location} = skillPreview(
+			skill,
+			root,
+			process.stdout.columns || 100,
+		);
 		lines.push(
-			`  ${mark} ${quote.bold(skill.name.padEnd(pad))}  ${oneLine(skill.description, process.stdout.columns ? process.stdout.columns - pad - 8 : 100)}`,
-			chalk.dim(
-				`${' '.repeat(pad + 6)}${tildify(shortPath(skill.location, root))}${skill.scope === 'built-in' ? ' · built-in' : ''}${loaded ? ' · loaded' : ''}`,
-			),
+			`  ${name('/' + skill.name)}  ${chalk.dim(skill.scope)}${loaded}`,
+			description,
+			chalk.dim(location),
+			'',
 		);
 	}
-	for (const d of problems) {
-		const mark =
-			d.level === 'error'
-				? chalk.red(figures.cross)
-				: chalk.yellow(figures.warning);
-		lines.push(
-			`  ${mark} ${chalk.dim(shortPath(d.location, root))} ${d.message}`,
-		);
-	}
-	process.stdout.write(`\n${lines.join('\n')}\n\n`);
+	process.stdout.write(`\n${lines.join('\n')}\n`);
 }
 
 export function prompt(): string {
 	return `${accent(figures.pointer)} `;
+}
+
+/** Browse only the catalog. Picking a name drafts a command for the user to edit. */
+export async function pickSkill(
+	skills: Skill[],
+	root: string,
+	active: string[],
+	input: Readable = process.stdin,
+	output: Writable = process.stderr,
+): Promise<string> {
+	const picker = new AutocompletePrompt({
+		input,
+		output,
+		options: skills.map(skill => ({value: skill.name, skill})),
+		filter: (search, {skill}) =>
+			`${skill.name} ${skill.description}`
+				.toLowerCase()
+				.includes(search.toLowerCase()),
+		render() {
+			if (this.state === 'submit' || this.state === 'cancel') return '';
+			const options = this.filteredOptions;
+			const index = options.findIndex(o => o.value === this.focusedValue);
+			const start = Math.max(0, index - 4);
+			const selected = options[index]?.skill;
+			const lines = [
+				`  ${accent.bold('Skills')}  ${this.userInputWithCursor}  ${err.dim(`${options.length}/${skills.length}`)}`,
+				'',
+			];
+			for (const {skill} of options.slice(start, start + 6)) {
+				const focus = selected === skill;
+				const label = focus
+					? accent.bold(`${figures.pointer} /${skill.name}`)
+					: `  /${skill.name}`;
+				const loaded = active.includes(skill.name)
+					? err.green('  loaded')
+					: '';
+				lines.push(`  ${label}  ${err.dim(skill.scope)}${loaded}`);
+			}
+			if (selected) {
+				const {description, location} = skillPreview(
+					selected,
+					root,
+					width(),
+				);
+				lines.push('', description, err.dim(location));
+			} else lines.push('    No matching skills');
+			lines.push(
+				'',
+				err.dim(
+					width() < 54
+						? '  ↑↓ move   Enter insert   Esc back'
+						: '  Type to filter   ↑↓ move   Enter insert   Esc back',
+				),
+			);
+			return lines.join('\n');
+		},
+	});
+	const name = await picker.prompt();
+	return typeof name === 'string' ? `/${name} ` : '';
 }
 
 export function note(text: string): void {

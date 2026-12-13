@@ -73,7 +73,7 @@ describe('Agent', () => {
 	});
 
 	it('discloses the 3P example only on its own read, after internal-comms', async () => {
-		const {agent, requests} = await agentFor([
+		const {agent, requests, events} = await agentFor([
 			read('.skills/internal-comms/SKILL.md'),
 			read('.skills/internal-comms/examples/3p-updates.md'),
 			reply('Done.'),
@@ -88,6 +88,10 @@ describe('Agent', () => {
 		expect(example).toContain('Dates Covered, usually a week');
 		expect(example).not.toContain(SKILL_BODY);
 		expect(agent.activeSkills).toEqual(['internal-comms']);
+		expect(events.filter(e => e.type === 'tool')).toMatchObject([
+			{kind: 'skill', target: 'internal-comms'},
+			{kind: 'resource', target: 'internal-comms/examples/3p-updates.md'},
+		]);
 	});
 
 	it('puts the skill in the message when the user picks it with /name', async () => {
