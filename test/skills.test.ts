@@ -1,3 +1,4 @@
+import {writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {describe, expect, it} from 'vitest';
@@ -86,6 +87,60 @@ describe('discoverSkills', () => {
 });
 
 describe('parseSkillFile', () => {
+	it('reads folded descriptions in Windows files with a UTF-8 BOM', async () => {
+		const file = path.join(await tempDir(), 'SKILL.md');
+		await writeFile(
+			file,
+			'\uFEFF---\r\nname: demo\r\ndescription: >-\r\n  One line\r\n  and another.\r\n---\r\n# Body',
+		);
+		expect((await parseSkillFile(file)).skill?.description).toBe(
+			'One line and another.',
+		);
+	});
+
+	it('counts Unicode characters and accepts lowercase names outside ASCII', async () => {
+		const file = await writeSkill(
+			await tempDir(),
+			'résumé-2',
+			`name: résumé-2\ndescription: ${'🙂'.repeat(1024)}`,
+		);
+		expect((await parseSkillFile(file)).diagnostics).toEqual([]);
+	});
+
+	it('warns on length violations but keeps a usable skill', async () => {
+		const name = 'a'.repeat(65);
+		const file = await writeSkill(
+			await tempDir(),
+			name,
+			`name: ${name}\ndescription: ${'x'.repeat(1025)}\ncompatibility: ""`,
+		);
+		const {skill, diagnostics} = await parseSkillFile(file);
+		expect(skill?.name).toBe(name);
+		expect(diagnostics.map(d => d.level)).toEqual([
+			'warning',
+			'warning',
+			'warning',
+		]);
+	});
+
+	it('reports an unreadable file without aborting discovery', async () => {
+		const file = path.join(await tempDir(), 'missing', 'SKILL.md');
+		const {skill, diagnostics} = await parseSkillFile(file);
+		expect(skill).toBeUndefined();
+		expect(diagnostics).toMatchObject([{level: 'error', location: file}]);
+	});
+
+	it('does not turn a broken YAML collection into a description', async () => {
+		const file = await writeSkill(
+			await tempDir(),
+			'demo',
+			'name: demo\ndescription: [unfinished',
+		);
+		const {skill, diagnostics} = await parseSkillFile(file);
+		expect(skill).toBeUndefined();
+		expect(diagnostics[0]).toMatchObject({level: 'error'});
+	});
+
 	it('warns but still loads a skill whose name breaks the rules', async () => {
 		const root = await tempDir();
 		const file = await writeSkill(
@@ -109,7 +164,7 @@ describe('parseSkillFile', () => {
 		const file = await writeSkill(
 			root,
 			'x',
-			'name: x\ndescription: Use when: the user asks for x.',
+			'name: x\ndescription: Use when: the user asks for x.\nmetadata:\n  author: skill-author',
 		);
 		expect((await parseSkillFile(file)).skill?.description).toBe(
 			'Use when: the user asks for x.',

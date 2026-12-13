@@ -109,8 +109,8 @@ async function findSkillFiles(dir: string, depth = 0): Promise<string[]> {
 	return nested.flat().sort();
 }
 
-const NAME_PATTERN = /^[a-z0-9]+(-[a-z0-9]+)*$/;
-const FRONTMATTER = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/;
+const NAME_PATTERN = /^[\p{L}\p{N}]+(-[\p{L}\p{N}]+)*$/u;
+const FRONTMATTER = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/;
 
 /**
  * Reads one SKILL.md, with the lenient validation the spec suggests for clients:
@@ -129,7 +129,14 @@ export async function parseSkillFile(
 		return {diagnostics};
 	};
 
-	const match = FRONTMATTER.exec(await readFile(file, 'utf8'));
+	const checkLength = (field: string, value: string, max: number) => {
+		const length = [...value].length; // Unicode characters, not UTF-16 code units.
+		if (length > max) warn(`${field} is ${length} characters (max ${max})`);
+	};
+
+	const text = await readFile(file, 'utf8').catch(() => undefined);
+	if (text === undefined) return fail('could not read SKILL.md');
+	const match = FRONTMATTER.exec(text);
 	if (!match)
 		return fail('no YAML frontmatter (the file must start with ---)');
 
@@ -142,39 +149,47 @@ export async function parseSkillFile(
 	const description =
 		typeof meta.description === 'string' ? meta.description.trim() : '';
 	if (!description) return fail('description is missing or empty');
-	if (description.length > 1024) {
-		warn(`description is ${description.length} characters (max 1024)`);
-	}
+	checkLength('description', description, 1024);
 
 	let name = typeof meta.name === 'string' ? meta.name.trim() : '';
 	if (!name) {
 		warn(`name is missing, so the folder name "${folder}" is used`);
 		name = folder;
 	}
-	if (name.length > 64) warn(`name is ${name.length} characters (max 64)`);
-	if (!NAME_PATTERN.test(name)) {
+	// Match the reference validator's treatment of Unicode and equivalent spellings.
+	const normalized = name.normalize('NFKC');
+	checkLength('name', normalized, 64);
+	if (
+		normalized !== normalized.toLowerCase() ||
+		!NAME_PATTERN.test(normalized)
+	) {
 		warn(
 			`name "${name}" should use lowercase letters, digits and single hyphens`,
 		);
 	}
-	if (name !== folder)
+	if (normalized !== folder.normalize('NFKC'))
 		warn(`name "${name}" does not match its folder "${folder}"`);
 
-	if (
-		typeof meta.compatibility === 'string' &&
-		meta.compatibility.length > 500
-	) {
-		warn(
-			`compatibility is ${meta.compatibility.length} characters (max 500)`,
-		);
+	if ('compatibility' in meta) {
+		if (
+			typeof meta.compatibility !== 'string' ||
+			!meta.compatibility.trim()
+		)
+			warn('compatibility should be a non-empty string');
+		else checkLength('compatibility', meta.compatibility, 500);
 	}
 
 	return {skill: {name, description, location: file, dir}, diagnostics};
 }
 
-/** The most common hand-written mistake is an unquoted colon in a value, so retry once with values quoted. */
+/** Repair plain values like "Use when: ..." without turning broken YAML collections into strings. */
 function parseFrontmatter(yaml: string): Record<string, unknown> | undefined {
-	for (const source of [yaml, quoteTopLevelValues(yaml)]) {
+	const repaired = yaml.replace(
+		/^([\w-]+):[ \t]+([\p{L}\p{N}].*:[ \t]+.+)$/gmu,
+		(_, key: string, value: string) =>
+			`${key}: ${JSON.stringify(value.trim())}`,
+	);
+	for (const source of new Set([yaml, repaired])) {
 		try {
 			const value: unknown = parseYaml(source);
 			if (value && typeof value === 'object' && !Array.isArray(value)) {
@@ -185,14 +200,6 @@ function parseFrontmatter(yaml: string): Record<string, unknown> | undefined {
 		}
 	}
 	return undefined;
-}
-
-function quoteTopLevelValues(yaml: string): string {
-	return yaml.replace(
-		/^([A-Za-z][\w-]*):[ \t]+(?!["'|>])(.+)$/gm,
-		(_, key: string, value: string) =>
-			`${key}: ${JSON.stringify(value.trim())}`,
-	);
 }
 
 /** Tier 1: what the model sees at startup. Descriptions decide activation; bodies stay on disk. */
