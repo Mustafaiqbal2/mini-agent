@@ -3,7 +3,7 @@ import {fileURLToPath} from 'node:url';
 import {describe, expect, it} from 'vitest';
 import {Agent, type AgentEvent} from '../src/agent.js';
 import {discoverSkills} from '../src/skills.js';
-import {fakeClaude, seen, tempDir, type Turn} from './helpers.js';
+import {fakeClaude, read, reply, seen, tempDir, type Turn} from './helpers.js';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SKILL_BODY = 'Your answer must start with this exact line';
@@ -23,21 +23,13 @@ async function agentFor(turns: Turn[]) {
 }
 
 const WELCOME = '> Welcome to our agent!\n\nThis is mini-agent.';
+const WELCOME_FILE = '.skills/welcome-me/SKILL.md';
 
 describe('Agent', () => {
-	it('activates welcome-me by reading its SKILL.md, and returns the answer as written', async () => {
+	it('delivers the exact welcome instructions only after the model reads SKILL.md', async () => {
 		const {agent, requests, events} = await agentFor([
-			{
-				content: [
-					{
-						type: 'tool_use',
-						name: 'read_file',
-						input: {file_path: '.skills/welcome-me/SKILL.md'},
-					},
-				],
-				stop_reason: 'tool_use',
-			},
-			{content: [{type: 'text', text: WELCOME}], stop_reason: 'end_turn'},
+			read(WELCOME_FILE),
+			reply(WELCOME),
 		]);
 
 		const result = await agent.run('new to this project what should i do');
@@ -49,8 +41,16 @@ describe('Agent', () => {
 			'<location>.skills/welcome-me/SKILL.md</location>',
 		);
 		expect(seen(requests[0]!)).not.toContain(SKILL_BODY);
+		expect(seen(requests[0]!)).not.toContain('> Welcome to our agent!');
 		// The instructions arrive only as the result of the read.
 		expect(seen(requests[1]!)).toContain(SKILL_BODY);
+		const results = requests[1]!.messages.at(-1)!.content;
+		expect(results).toMatchObject([
+			{
+				type: 'tool_result',
+				content: expect.stringMatching(/^> Welcome to our agent!\r?$/m),
+			},
+		]);
 		expect(events).toContainEqual({
 			type: 'tool',
 			kind: 'skill',
@@ -60,23 +60,38 @@ describe('Agent', () => {
 		expect(agent.activeSkills).toEqual(['welcome-me']);
 	});
 
-	it('loads no skill for a request no skill matches', async () => {
+	it('sends only the catalog when the model answers the weather prompt directly', async () => {
 		const {agent, requests} = await agentFor([
-			{
-				content: [{type: 'text', text: "I can't check the weather."}],
-				stop_reason: 'end_turn',
-			},
+			reply("I can't check the weather."),
 		]);
 		await agent.run("what's the weather?");
 		expect(requests).toHaveLength(1);
+		expect(seen(requests[0]!)).toContain('<name>welcome-me</name>');
 		expect(seen(requests[0]!)).not.toContain(SKILL_BODY);
+		expect(seen(requests[0]!)).not.toContain('> Welcome to our agent!');
 		expect(agent.activeSkills).toEqual([]);
 	});
 
-	it('puts the skill in the message when the user picks it with /name', async () => {
-		const {agent, requests, skills} = await agentFor([
-			{content: [{type: 'text', text: WELCOME}], stop_reason: 'end_turn'},
+	it('discloses the 3P example only on its own read, after internal-comms', async () => {
+		const {agent, requests} = await agentFor([
+			read('.skills/internal-comms/SKILL.md'),
+			read('.skills/internal-comms/examples/3p-updates.md'),
+			reply('Done.'),
 		]);
+		await agent.run('write a 3P update');
+
+		const [catalog, instructions, example] = requests.map(seen);
+		expect(catalog).toContain('<name>internal-comms</name>');
+		expect(catalog).not.toContain('examples/3p-updates.md');
+		expect(instructions).toContain('examples/3p-updates.md');
+		expect(instructions).not.toContain('Dates Covered, usually a week');
+		expect(example).toContain('Dates Covered, usually a week');
+		expect(example).not.toContain(SKILL_BODY);
+		expect(agent.activeSkills).toEqual(['internal-comms']);
+	});
+
+	it('puts the skill in the message when the user picks it with /name', async () => {
+		const {agent, requests, skills} = await agentFor([reply(WELCOME)]);
 		const welcome = skills.find(s => s.name === 'welcome-me')!;
 		await agent.run('', {skill: welcome});
 		const message = JSON.stringify(requests[0]!.messages[0]);
@@ -84,10 +99,36 @@ describe('Agent', () => {
 		expect(message).toContain(SKILL_BODY);
 	});
 
+	it('reuses instructions across file and slash activations until /clear', async () => {
+		const {agent, requests, skills} = await agentFor([
+			read(WELCOME_FILE),
+			reply(WELCOME),
+			reply('Done.'),
+			read(WELCOME_FILE),
+			reply(WELCOME),
+		]);
+		const skill = skills.find(s => s.name === 'welcome-me')!;
+		await agent.run('new here');
+		await agent.run('help a teammate too', {skill});
+		const followUp = requests[2]!.messages.at(-1)!.content;
+		expect(followUp).not.toContain(SKILL_BODY);
+		expect(followUp).toContain('welcome-me');
+		expect(followUp).toContain('help a teammate too');
+
+		agent.reset();
+		expect(agent.activeSkills).toEqual([]);
+		await agent.run('', {skill});
+		expect(requests[3]!.messages).toHaveLength(1);
+		expect(seen(requests[3]!)).toContain(SKILL_BODY);
+		expect(JSON.stringify(requests[4]!.messages.at(-1))).not.toContain(
+			SKILL_BODY,
+		);
+	});
+
 	it('keeps the conversation going across questions', async () => {
 		const {agent, requests} = await agentFor([
-			{content: [{type: 'text', text: 'One.'}], stop_reason: 'end_turn'},
-			{content: [{type: 'text', text: 'Two.'}], stop_reason: 'end_turn'},
+			reply('One.'),
+			reply('Two.'),
 		]);
 		await agent.run('first');
 		await agent.run('second');
@@ -100,18 +141,9 @@ describe('Agent', () => {
 
 	it('undoes a failed question, so the next one starts clean', async () => {
 		const {agent, requests} = await agentFor([
-			{
-				content: [
-					{
-						type: 'tool_use',
-						name: 'read_file',
-						input: {file_path: '.skills/welcome-me/SKILL.md'},
-					},
-				],
-				stop_reason: 'tool_use',
-			},
+			read(WELCOME_FILE),
 			{status: 400, message: 'bad request'},
-			{content: [{type: 'text', text: 'Fine.'}], stop_reason: 'end_turn'},
+			reply('Fine.'),
 		]);
 		await expect(agent.run('new here')).rejects.toThrow(/bad request/);
 		expect(agent.activeSkills).toEqual([]);
@@ -121,11 +153,10 @@ describe('Agent', () => {
 	});
 
 	it('stops on Ctrl+C and keeps nothing from that question', async () => {
-		const reply: Turn = {
-			content: [{type: 'text', text: 'Fine.'}],
-			stop_reason: 'end_turn',
-		};
-		const {agent, requests} = await agentFor([reply, reply]);
+		const {agent, requests} = await agentFor([
+			reply('Fine.'),
+			reply('Fine.'),
+		]);
 		const controller = new AbortController();
 		controller.abort();
 		await expect(
@@ -168,7 +199,7 @@ describe('Agent', () => {
 				],
 				stop_reason: 'tool_use',
 			},
-			{content: [{type: 'text', text: 'Done.'}], stop_reason: 'end_turn'},
+			reply('Done.'),
 		]);
 		await agent.run('new here');
 		expect(events).toContainEqual({type: 'thinking', delta: note});
@@ -187,9 +218,7 @@ describe('Agent', () => {
 	});
 
 	it('sends the settings Sonnet 5.5 wants with every request', async () => {
-		const {agent, requests} = await agentFor([
-			{content: [{type: 'text', text: 'Hi.'}], stop_reason: 'end_turn'},
-		]);
+		const {agent, requests} = await agentFor([reply('Hi.')]);
 		await agent.run('hi');
 		const request = requests[0]! as unknown as Record<string, unknown> &
 			(typeof requests)[0];

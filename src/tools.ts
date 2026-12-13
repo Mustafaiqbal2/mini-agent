@@ -15,7 +15,7 @@ import {promisify} from 'node:util';
 import type Anthropic from '@anthropic-ai/sdk';
 import {distance} from 'fastest-levenshtein';
 import {z} from 'zod';
-import {shortPath, skillResources, type Skill} from './skills.js';
+import {shortPath, skillContent, type Skill} from './skills.js';
 
 const MAX_LINES = 2000;
 const MAX_LINE_CHARS = 2000;
@@ -78,7 +78,7 @@ const SHOWS_CONTENT = new Set(['log', 'show', 'diff', 'grep']);
 const TOOLS = {
 	read_file: {
 		schema: ReadFile,
-		description: `Read a text file as numbered lines, ${MAX_LINES} lines at a time. Use offset and limit for long files. Reading a skill's SKILL.md activates that skill.`,
+		description: `Read a text file as numbered lines, ${MAX_LINES} lines at a time. Use offset and limit for long files. Reading a catalogued SKILL.md activates that skill in full, regardless of offset or limit.`,
 	},
 	read_directory: {
 		schema: ReadDirectory,
@@ -153,39 +153,36 @@ export class Toolbox {
 	async run(
 		call: Anthropic.ToolUseBlock,
 	): Promise<Anthropic.ToolResultBlockParam> {
-		const result = (content: string, error?: string) => ({
+		const result = (content: string, error = false) => ({
 			type: 'tool_result' as const,
 			tool_use_id: call.id,
 			content,
 			...(error ? {is_error: true} : {}),
 		});
 
-		const tool = TOOLS[call.name as ToolName];
-		if (!tool)
-			return result(
-				`There is no tool named ${call.name}.`,
-				'unknown tool',
-			);
+		const name = call.name as ToolName;
+		if (!Object.hasOwn(TOOLS, name))
+			return result(`There is no tool named ${name}.`, true);
 
 		// Eager input streaming skips the API's own validation, so check the input here.
-		const input = tool.schema.safeParse(call.input);
+		const input = TOOLS[name].schema.safeParse(call.input);
 		if (!input.success) {
 			this.onEvent({
 				type: 'tool',
-				kind: KIND[call.name as ToolName],
+				kind: KIND[name],
 				target: call.name,
 				error: 'invalid input',
 			});
 			return result(
 				JSON.stringify({INVALID_JSON: JSON.stringify(call.input)}),
-				'invalid',
+				true,
 			);
 		}
 
-		const event = describe(call.name as ToolName, input.data, this.root);
+		const event = describe(name, input.data, this.root);
 		try {
 			const {content, skill, detail} = await this.dispatch(
-				call.name as ToolName,
+				name,
 				input.data,
 			);
 			this.onEvent(
@@ -197,7 +194,7 @@ export class Toolbox {
 		} catch (error) {
 			if (!(error instanceof ToolError)) throw error;
 			this.onEvent({...event, error: error.message});
-			return result(error.message, error.message);
+			return result(error.message, true);
 		}
 	}
 
@@ -230,16 +227,14 @@ export class Toolbox {
 	}: z.infer<typeof ReadFile>) {
 		const file = this.resolve(file_path);
 		const shown = shortPath(file, this.root);
-		// A skill's other files are its third tier: they load only after its SKILL.md.
-		const owner = this.skills.find(s => isInside(s.dir, file));
-		if (
-			owner &&
-			!this.active.has(owner.name) &&
-			path.relative(owner.location, file) !== ''
-		) {
-			throw new ToolError(
-				`${shown} belongs to the ${owner.name} skill. Read ${shortPath(owner.location, this.root)} first, if the task calls for that skill.`,
-			);
+		const skill = this.skills.find(
+			s => path.relative(s.location, file) === '',
+		);
+		if (skill && this.active.has(skill.name)) {
+			return {
+				content: `The ${skill.name} skill is already active. Use its earlier instructions.`,
+				detail: 'already active',
+			};
 		}
 		const info = await stat(file).catch(() => undefined);
 		if (!info) throw new ToolError(await this.notFound(file));
@@ -248,9 +243,9 @@ export class Toolbox {
 				`${shown} is a folder. Use read_directory to list it.`,
 			);
 		}
-		if (info.size > MAX_FILE_BYTES) {
+		if (info.size > (skill ? MAX_OUTPUT_BYTES : MAX_FILE_BYTES)) {
 			throw new ToolError(
-				`${shown} is too large to read (${Math.round(info.size / 1e6)} MB).`,
+				`${shown} is too large to read (${Math.ceil(info.size / 1024)} KB).`,
 			);
 		}
 
@@ -266,7 +261,15 @@ export class Toolbox {
 		if (bytes.subarray(0, 8000).includes(0)) {
 			throw new ToolError(`${shown} is a binary file.`);
 		}
-		const lines = bytes.toString('utf8').replace(/^﻿/, '').split(/\r?\n/);
+		const text = bytes.toString('utf8').replace(/^\uFEFF/, '');
+		// A line window must never unlock resources with half the instructions missing.
+		if (skill) {
+			const content = await skillContent(skill, text, this.root);
+			this.active.add(skill.name);
+			return {content, skill: skill.name, detail: `read ${shown}`};
+		}
+
+		const lines = text.split(/\r?\n/);
 		if (lines.at(-1) === '') lines.pop();
 		if (offset > Math.max(lines.length, 1)) {
 			throw new ToolError(`${shown} has only ${lines.length} lines.`);
@@ -293,35 +296,19 @@ export class Toolbox {
 			? `lines ${offset}-${last} of ${lines.length}`
 			: count(lines.length, 'line');
 
-		// Reading a skill's SKILL.md is how the model activates it.
-		const skill = this.skills.find(
-			s => path.relative(s.location, file) === '',
-		);
-		if (!skill || this.active.has(skill.name)) return {content, detail};
-		this.active.add(skill.name);
-		return {
-			content: content + (await skillNote(skill, this.root)),
-			skill: skill.name,
-			detail: `read ${shown}`,
-		};
+		return {content, detail};
 	}
 
-	/** The user typed /<skill>: the harness loads the skill itself and puts it in the user message. */
+	/** /name uses the same read and deduplication as model-driven activation. */
 	async loadSkill(skill: Skill): Promise<string> {
-		const text = await readFile(skill.location, 'utf8');
-		this.active.add(skill.name);
+		const result = await this.readFile({file_path: skill.location});
 		this.onEvent({
 			type: 'tool',
 			kind: 'skill',
 			target: skill.name,
-			detail: `loaded by /${skill.name}`,
+			detail: `${result.skill ? 'loaded' : 'reused'} by /${skill.name}`,
 		});
-		return [
-			`<skill_content name="${skill.name}">`,
-			text.trim(),
-			(await skillNote(skill, this.root)).trim(),
-			'</skill_content>',
-		].join('\n');
+		return result.content;
 	}
 
 	private async readDirectory({path: dir}: z.infer<typeof ReadDirectory>) {
@@ -443,6 +430,16 @@ export class Toolbox {
 				`${shortPath(file, this.root)} may hold secrets, so it is not read.`,
 			);
 		}
+		const owner = this.skills.find(s => isInside(s.dir, file));
+		if (
+			owner &&
+			!this.active.has(owner.name) &&
+			path.relative(owner.location, file) !== ''
+		) {
+			throw new ToolError(
+				`${shortPath(file, this.root)} belongs to the ${owner.name} skill. Read ${shortPath(owner.location, this.root)} first, if the task calls for that skill.`,
+			);
+		}
 		return file;
 	}
 
@@ -520,19 +517,6 @@ function isInside(dir: string, file: string): boolean {
 		relative === '' ||
 		(relative.split(path.sep)[0] !== '..' && !path.isAbsolute(relative))
 	);
-}
-
-/** Told to the model when a skill activates: where its relative paths point, and what else it holds. */
-async function skillNote(skill: Skill, root: string): Promise<string> {
-	const files = await skillResources(skill);
-	const folder = shortPath(skill.dir, root);
-	return [
-		'',
-		`[Skill "${skill.name}" is now active. Its folder is ${folder}; paths in it are relative to that folder.`,
-		files.length
-			? `Other files in this skill, to read only when the instructions point to them: ${files.join(', ')}]`
-			: 'It has no other files.]',
-	].join('\n');
 }
 
 function describe(name: ToolName, input: unknown, root: string): ToolEvent {

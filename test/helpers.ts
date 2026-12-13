@@ -38,6 +38,17 @@ export type Turn =
 	| {content: Block[]; stop_reason: Anthropic.StopReason}
 	| {status: number; message: string};
 
+export function read(file_path: string): Turn {
+	return {
+		content: [{type: 'tool_use', name: 'read_file', input: {file_path}}],
+		stop_reason: 'tool_use',
+	};
+}
+
+export function reply(text: string): Turn {
+	return {content: [{type: 'text', text}], stop_reason: 'end_turn'};
+}
+
 /**
  * A local stand-in for the Messages API. It answers each request with the next
  * scripted turn, streamed as server-sent events in the API's format, and records

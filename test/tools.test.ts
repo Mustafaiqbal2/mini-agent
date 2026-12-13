@@ -65,7 +65,7 @@ describe('read_file', () => {
 			file_path: '.skills/demo/SKILL.md',
 		});
 		expect(first.text).toContain('Do the thing.');
-		expect(first.text).toContain('[Skill "demo" is now active.');
+		expect(first.text).toContain('Skill directory: .skills/demo');
 		expect(first.text).toContain('examples/one.md');
 		expect([...toolbox.active]).toEqual(['demo']);
 		expect(events.at(-1)).toMatchObject({kind: 'skill', target: 'demo'});
@@ -73,8 +73,39 @@ describe('read_file', () => {
 		const again = await call('read_file', {
 			file_path: '.skills/demo/SKILL.md',
 		});
-		expect(again.text).toMatch(/has not changed since you read it/);
+		expect(again.text).toMatch(/already active/);
 		expect(events.at(-1)).toMatchObject({kind: 'read'});
+	});
+
+	it('always loads the full skill, even for a one-line read or a long instruction', async () => {
+		const {call, root} = await setup();
+		const instruction = 'x'.repeat(2100) + ' Do this last.';
+		await writeSkill(
+			root,
+			'.skills/demo',
+			'name: demo\ndescription: A demo.',
+			instruction,
+		);
+		const file_path = '.skills/demo/SKILL.md';
+		const first = await call('read_file', {file_path, offset: 2, limit: 1});
+		expect(first.text).toContain(instruction);
+		expect(first.text).toContain('examples/one.md');
+		const again = await call('read_file', {file_path});
+		expect(again.text).not.toContain(instruction);
+	});
+
+	it('leaves resources closed if loading the instructions fails', async () => {
+		const {call, root, toolbox} = await setup();
+		await writeFile(path.join(root, '.skills/demo/SKILL.md'), 'bad\0file');
+		expect(
+			(await call('read_file', {file_path: '.skills/demo/SKILL.md'}))
+				.error,
+		).toBe(true);
+		expect(toolbox.active.size).toBe(0);
+		expect(
+			(await call('read_directory', {path: '.skills/demo/examples'}))
+				.error,
+		).toBe(true);
 	});
 
 	it("keeps a skill's other files closed until its SKILL.md is read", async () => {
@@ -138,6 +169,11 @@ describe('read_file', () => {
 		const result = await call('read_file', {path: 'notes.txt'});
 		expect(result.error).toBe(true);
 		expect(JSON.parse(result.text)).toHaveProperty('INVALID_JSON');
+	});
+
+	it('returns an error for unknown tools, including inherited property names', async () => {
+		const {call} = await setup();
+		expect((await call('constructor', {})).error).toBe(true);
 	});
 });
 

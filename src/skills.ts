@@ -209,8 +209,26 @@ export function skillCatalog(skills: Skill[], root: string): string {
 	return `<available_skills>\n${entries.join('\n')}\n</available_skills>`;
 }
 
-/** A skill's other files (relative paths), listed when it activates so the model knows what it can read. */
-export async function skillResources(skill: Skill): Promise<string[]> {
+/** Both activation paths send the same, unnumbered instructions and a list of paths, never the resources themselves. */
+export async function skillContent(
+	skill: Skill,
+	text: string,
+	root: string,
+): Promise<string> {
+	const files = await skillResources(skill);
+	return [
+		`<skill_content name="${xml(skill.name)}">`,
+		text.trim(),
+		'',
+		`Skill directory: ${shortPath(skill.dir, root)}. Resolve relative references against this directory.`,
+		...(files.length
+			? [`Other files (read only as needed): ${files.join(', ')}`]
+			: []),
+		'</skill_content>',
+	].join('\n');
+}
+
+async function skillResources(skill: Skill): Promise<string[]> {
 	const files: string[] = [];
 	const walk = async (dir: string): Promise<void> => {
 		for (const entry of await readdir(dir, {withFileTypes: true})) {
@@ -241,6 +259,7 @@ export function shortPath(file: string, root: string): string {
 function xml(text: string): string {
 	return text
 		.replace(/&/g, '&amp;')
+		.replace(/"/g, '&quot;')
 		.replace(/</g, '&lt;')
 		.replace(/>/g, '&gt;');
 }
