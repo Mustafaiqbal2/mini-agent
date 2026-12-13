@@ -1,20 +1,29 @@
+import {writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {describe, expect, it} from 'vitest';
 import {Agent, type AgentEvent} from '../src/agent.js';
 import {discoverSkills} from '../src/skills.js';
-import {fakeClaude, read, reply, seen, tempDir, type Turn} from './helpers.js';
+import {
+	fakeClaude,
+	initRepo,
+	read,
+	reply,
+	seen,
+	tempDir,
+	type Turn,
+} from './helpers.js';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SKILL_BODY = 'Your answer must start with this exact line';
 
-async function agentFor(turns: Turn[]) {
+async function agentFor(turns: Turn[], root = repo) {
 	const {client, requests} = await fakeClaude(turns);
-	const {skills} = await discoverSkills(repo, await tempDir());
+	const {skills} = await discoverSkills(root, await tempDir());
 	const events: AgentEvent[] = [];
 	const agent = new Agent({
 		client,
-		root: repo,
+		root,
 		skills,
 		model: 'claude-sonnet-5-5',
 		onEvent: event => events.push(event),
@@ -70,6 +79,34 @@ describe('Agent', () => {
 		expect(seen(requests[0]!)).not.toContain(SKILL_BODY);
 		expect(seen(requests[0]!)).not.toContain('> Welcome to our agent!');
 		expect(agent.activeSkills).toEqual([]);
+	});
+
+	it('uses the bundled changelog skill with the target project’s Git history', async () => {
+		const project = await tempDir();
+		const git = initRepo(project);
+		await writeFile(
+			path.join(project, 'export.ts'),
+			'export const format = "csv";',
+		);
+		git('add', 'export.ts');
+		git('commit', '-qm', 'Add CSV export');
+		const {agent, requests} = await agentFor(
+			[
+				read(path.join(repo, '.skills/changelog-generator/SKILL.md')),
+				{
+					content: [{type: 'tool_use', name: 'git_log', input: {}}],
+					stop_reason: 'tool_use',
+				},
+				reply('You can now export CSV files.'),
+			],
+			project,
+		);
+		await agent.run('write a changelog for the recent commits');
+		expect(agent.activeSkills).toEqual(['changelog-generator']);
+		expect(seen(requests[0]!)).not.toContain('# Changelog Generator');
+		expect(seen(requests[1]!)).toContain('# Changelog Generator');
+		expect(seen(requests[2]!)).toContain('Add CSV export');
+		expect(seen(requests[2]!)).not.toContain(SKILL_BODY);
 	});
 
 	it('discloses the 3P example only on its own read, after internal-comms', async () => {

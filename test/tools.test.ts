@@ -1,11 +1,10 @@
-import {execFileSync} from 'node:child_process';
 import {mkdir, symlink, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import type Anthropic from '@anthropic-ai/sdk';
 import {describe, expect, it} from 'vitest';
 import {discoverSkills} from '../src/skills.js';
 import {Toolbox, type ToolEvent} from '../src/tools.js';
-import {tempDir, writeSkill} from './helpers.js';
+import {initRepo, tempDir, writeSkill} from './helpers.js';
 
 async function setup() {
 	const root = await tempDir();
@@ -237,23 +236,7 @@ describe('read_directory', () => {
 describe('Git tools', () => {
 	async function repo() {
 		const {call, root} = await setup();
-		const git = (...args: string[]) =>
-			execFileSync(
-				'git',
-				[
-					'-c',
-					'core.autocrlf=false',
-					'-c',
-					'user.name=t',
-					'-c',
-					'user.email=t@t',
-					'-c',
-					'commit.gpgSign=false',
-					...args,
-				],
-				{cwd: root, stdio: 'pipe'},
-			);
-		git('init', '-q');
+		const git = initRepo(root);
 		git('add', 'notes.txt');
 		git('commit', '-qm', 'Add notes');
 		git('add', '.skills');

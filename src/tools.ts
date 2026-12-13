@@ -88,15 +88,6 @@ const TOOLS = {
 	},
 };
 
-type ToolName = keyof typeof TOOLS;
-
-const KIND: Record<ToolName, ToolEvent['kind']> = {
-	read_file: 'read',
-	read_directory: 'list',
-	git_log: 'git',
-	find_files: 'git',
-};
-
 /** Tool definitions for the Messages API, with JSON Schemas generated from the zod schemas. */
 export const toolDefinitions: Anthropic.Tool[] = Object.entries(TOOLS).map(
 	([name, {schema, description}]) => {
@@ -114,14 +105,17 @@ export const toolDefinitions: Anthropic.Tool[] = Object.entries(TOOLS).map(
 /** What the UI shows for each tool call. */
 export type ToolEvent = {
 	type: 'tool';
-	kind: 'skill' | 'resource' | 'read' | 'list' | 'git';
+	kind: 'skill' | 'resource' | 'read' | 'list' | 'git' | 'error';
 	target: string;
 	/** What came back, in a few words: "84 lines", "3 folders, 9 files". */
 	detail?: string;
 	error?: string;
 };
 
-/** A failure the model should see and can recover from, as opposed to a bug. */
+/** A tool returns the model's text together with a short description for the terminal. */
+type ToolOutput = Omit<ToolEvent, 'type' | 'error'> & {content: string};
+
+/** A failure the model can act on. */
 class ToolError extends Error {}
 
 export class Toolbox {
@@ -151,53 +145,28 @@ export class Toolbox {
 	async run(
 		call: Anthropic.ToolUseBlock,
 	): Promise<Anthropic.ToolResultBlockParam> {
-		const result = (content: string, error = false) => ({
-			type: 'tool_result' as const,
-			tool_use_id: call.id,
-			content,
-			...(error ? {is_error: true} : {}),
-		});
-
-		const name = call.name as ToolName;
-		if (!Object.hasOwn(TOOLS, name))
-			return result(`There is no tool named ${name}.`, true);
-
-		// Eager input streaming skips the API's own validation, so check the input here.
-		const input = TOOLS[name].schema.safeParse(call.input);
-		if (!input.success) {
+		const result = {type: 'tool_result' as const, tool_use_id: call.id};
+		try {
+			const {content, ...event} = await this.dispatch(
+				call.name,
+				call.input,
+			);
+			this.onEvent({type: 'tool', ...event});
+			return {...result, content};
+		} catch (error) {
+			if (!(error instanceof ToolError || error instanceof z.ZodError))
+				throw error;
+			const invalid = error instanceof z.ZodError;
 			this.onEvent({
 				type: 'tool',
-				kind: KIND[name],
+				kind: 'error',
 				target: call.name,
-				error: 'invalid input',
+				error: invalid ? 'invalid input' : error.message,
 			});
-			return result(
-				JSON.stringify({INVALID_JSON: JSON.stringify(call.input)}),
-				true,
-			);
-		}
-
-		const event = describe(name, input.data, this.root);
-		try {
-			const {content, skill, resource, detail} = await this.dispatch(
-				name,
-				input.data,
-			);
-			if (skill)
-				this.onEvent({...event, kind: 'skill', target: skill, detail});
-			else if (resource)
-				this.onEvent({
-					...event,
-					kind: 'resource',
-					target: resource,
-					detail,
-				});
-			else this.onEvent({...event, detail});
-			return result(content);
-		} catch (error) {
-			if (!(error instanceof ToolError)) throw error;
-			this.onEvent({...event, error: error.message});
-			return result(error.message, true);
+			const content = invalid
+				? JSON.stringify({INVALID_JSON: JSON.stringify(call.input)})
+				: error.message;
+			return {...result, content, is_error: true};
 		}
 	}
 
@@ -207,26 +176,19 @@ export class Toolbox {
 		this.seen.clear();
 	}
 
-	private dispatch(
-		name: ToolName,
-		input: unknown,
-	): Promise<{
-		content: string;
-		skill?: string;
-		resource?: string;
-		detail?: string;
-	}> {
+	// Eager input streaming skips server-side validation. Parse before dispatch.
+	private dispatch(name: string, input: unknown): Promise<ToolOutput> {
 		switch (name) {
 			case 'read_file':
-				return this.readFile(input as z.infer<typeof ReadFile>);
+				return this.readFile(ReadFile.parse(input));
 			case 'read_directory':
-				return this.readDirectory(
-					input as z.infer<typeof ReadDirectory>,
-				);
+				return this.readDirectory(ReadDirectory.parse(input));
 			case 'git_log':
-				return this.gitLog(input as z.infer<typeof GitLog>);
+				return this.gitLog(GitLog.parse(input));
 			case 'find_files':
-				return this.findFiles(input as z.infer<typeof FindFiles>);
+				return this.findFiles(FindFiles.parse(input));
+			default:
+				throw new ToolError(`There is no tool named ${name}.`);
 		}
 	}
 
@@ -234,15 +196,17 @@ export class Toolbox {
 		file_path,
 		offset = 1,
 		limit = MAX_LINES,
-	}: z.infer<typeof ReadFile>) {
+	}: z.infer<typeof ReadFile>): Promise<ToolOutput> {
 		const {file, owner} = await this.resolve(file_path);
 		const shown = shortPath(file, this.root);
+		const label = {kind: 'read', target: shown} as const;
 		const skill =
 			owner && path.relative(owner.location, file) === ''
 				? owner
 				: undefined;
 		if (skill && this.active.has(skill.name)) {
 			return {
+				...label,
 				content: `The ${skill.name} skill is already active. Use its earlier instructions.`,
 				detail: 'already active',
 			};
@@ -264,6 +228,7 @@ export class Toolbox {
 		const key = `${file}:${offset}:${limit}`;
 		if (this.seen.get(key) === info.mtimeMs) {
 			return {
+				...label,
 				content: `${shown} has not changed since you read it. Use the earlier result.`,
 				detail: 'unchanged',
 			};
@@ -278,7 +243,12 @@ export class Toolbox {
 		if (skill) {
 			const content = await skillContent(skill, text, this.root);
 			this.active.add(skill.name);
-			return {content, skill: skill.name, detail: `read ${shown}`};
+			return {
+				content,
+				kind: 'skill',
+				target: skill.name,
+				detail: `read ${shown}`,
+			};
 		}
 
 		const lines = text.split(/\r?\n/);
@@ -311,7 +281,10 @@ export class Toolbox {
 		return {
 			content,
 			detail,
-			resource: owner && `${owner.name}/${shortPath(file, owner.dir)}`,
+			kind: owner ? 'resource' : 'read',
+			target: owner
+				? `${owner.name}/${shortPath(file, owner.dir)}`
+				: shown,
 		};
 	}
 
@@ -322,12 +295,14 @@ export class Toolbox {
 			type: 'tool',
 			kind: 'skill',
 			target: skill.name,
-			detail: `${result.skill ? 'loaded' : 'reused'} by /${skill.name}`,
+			detail: `${result.kind === 'skill' ? 'loaded' : 'reused'} by /${skill.name}`,
 		});
 		return result.content;
 	}
 
-	private async readDirectory({path: dir}: z.infer<typeof ReadDirectory>) {
+	private async readDirectory({
+		path: dir,
+	}: z.infer<typeof ReadDirectory>): Promise<ToolOutput> {
 		const {file: folder} = await this.resolve(dir);
 		const shown = shortPath(folder, this.root);
 		const entries = await readdir(folder, {withFileTypes: true}).catch(
@@ -359,6 +334,8 @@ export class Toolbox {
 
 		const counts = `${count(folders.length, 'folder')}, ${count(files.length, 'file')}`;
 		return {
+			kind: 'list',
+			target: `${shown}/`,
 			content: `${shown}: ${counts}\n${listed.slice(0, MAX_ENTRIES).join('\n')}${more}`,
 			detail: counts,
 		};
@@ -366,7 +343,7 @@ export class Toolbox {
 
 	private gitLog({limit = 20}: z.infer<typeof GitLog>) {
 		// Keep commits that only touched skills. No patches or file bodies.
-		return this.git([
+		return this.git(`log -${limit}`, [
 			'log',
 			'--no-patch',
 			'--format=%h %as%d %s',
@@ -381,7 +358,10 @@ export class Toolbox {
 		const args = containing
 			? ['grep', '--no-textconv', '-IlF', '-e', containing]
 			: ['ls-files'];
-		return this.git([
+		const label = containing
+			? `grep -lF ${JSON.stringify(containing)}`
+			: 'ls-files';
+		return this.git(label, [
 			...args,
 			'--',
 			'.',
@@ -389,7 +369,7 @@ export class Toolbox {
 		]);
 	}
 
-	private async git(args: string[]) {
+	private async git(target: string, args: string[]): Promise<ToolOutput> {
 		try {
 			const {stdout} = await promisify(execFile)(
 				'git',
@@ -409,6 +389,8 @@ export class Toolbox {
 					: stdout;
 			const lines = output.split('\n').filter(Boolean).length;
 			return {
+				kind: 'git',
+				target,
 				content: output || '(no output)',
 				detail: lines ? count(lines, 'line') : 'no output',
 			};
@@ -420,7 +402,12 @@ export class Toolbox {
 			};
 			// git grep exits with 1, and says nothing, when nothing matches.
 			if (args[0] === 'grep' && code === 1 && !stderr?.trim()) {
-				return {content: 'No matches.', detail: 'no matches'};
+				return {
+					kind: 'git',
+					target,
+					content: 'No matches.',
+					detail: 'no matches',
+				};
 			}
 			throw new ToolError((stderr || message).trim());
 		}
@@ -495,46 +482,4 @@ function isInside(dir: string, file: string): boolean {
 		relative === '' ||
 		(relative.split(path.sep)[0] !== '..' && !path.isAbsolute(relative))
 	);
-}
-
-function describe(name: ToolName, input: unknown, root: string): ToolEvent {
-	switch (name) {
-		case 'read_file': {
-			const {file_path, offset} = input as z.infer<typeof ReadFile>;
-			const target = shortPath(path.resolve(root, file_path), root);
-			return {
-				type: 'tool',
-				kind: 'read',
-				target: offset ? `${target}:${offset}` : target,
-			};
-		}
-		case 'read_directory': {
-			const target = shortPath(
-				path.resolve(
-					root,
-					(input as z.infer<typeof ReadDirectory>).path,
-				),
-				root,
-			);
-			return {
-				type: 'tool',
-				kind: 'list',
-				target: target === '.' ? './' : `${target}/`,
-			};
-		}
-		case 'git_log': {
-			const {limit = 20} = input as z.infer<typeof GitLog>;
-			return {type: 'tool', kind: 'git', target: `log -${limit}`};
-		}
-		case 'find_files': {
-			const {containing} = input as z.infer<typeof FindFiles>;
-			return {
-				type: 'tool',
-				kind: 'git',
-				target: containing
-					? `grep -lF ${JSON.stringify(containing)}`
-					: 'ls-files',
-			};
-		}
-	}
 }

@@ -171,7 +171,7 @@ export class RunView {
 function stepLine(event: Extract<AgentEvent, {type: 'tool'}>): string {
 	const {kind, target, detail, error} = event;
 	if (error)
-		return `  ${err.red(figures.cross)} ${kind}  ${oneLine(error, width() - 14)}`;
+		return `  ${err.red(figures.cross)} ${target}  ${oneLine(error, width() - target.length - 7)}`;
 	const budget = kind === 'resource' ? 19 : 13;
 	const note =
 		detail &&

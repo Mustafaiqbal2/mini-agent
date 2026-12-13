@@ -1,3 +1,4 @@
+import {execFileSync} from 'node:child_process';
 import {mkdir, mkdtemp, realpath, rm, writeFile} from 'node:fs/promises';
 import http from 'node:http';
 import type {AddressInfo} from 'node:net';
@@ -15,6 +16,28 @@ export async function tempDir(): Promise<string> {
 	const dir = await mkdtemp(path.join(os.tmpdir(), 'mini-agent-'));
 	cleanups.push(() => rm(dir, {recursive: true, force: true}));
 	return realpath(dir);
+}
+
+/** Keep Git tests independent of the contributor's identity and signing setup. */
+export function initRepo(root: string) {
+	const git = (...args: string[]) =>
+		execFileSync(
+			'git',
+			[
+				'-c',
+				'core.autocrlf=false',
+				'-c',
+				'user.name=Test',
+				'-c',
+				'user.email=test@example.com',
+				'-c',
+				'commit.gpgSign=false',
+				...args,
+			],
+			{cwd: root, stdio: 'pipe'},
+		);
+	git('init', '-q');
+	return git;
 }
 
 export async function writeSkill(
