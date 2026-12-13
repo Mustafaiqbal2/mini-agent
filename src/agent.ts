@@ -1,7 +1,7 @@
 // The agent loop: stream Claude's reply, run the tools it asks for, send the
 // results back, and repeat until it answers.
 
-import Anthropic from '@anthropic-ai/sdk';
+import type Anthropic from '@anthropic-ai/sdk';
 import {skillCatalog, type Skill} from './skills.js';
 import {Toolbox, toolDefinitions, type ToolEvent} from './tools.js';
 
@@ -15,7 +15,6 @@ export type AgentEvent =
 	| {type: 'text'; delta: string}
 	/** What Claude said or thought before it called tools: progress, not the answer. */
 	| {type: 'narration'; text: string}
-	| {type: 'retry'}
 	| ToolEvent;
 
 export type Usage = {input: number; output: number};
@@ -149,55 +148,40 @@ export class Agent {
 	}
 
 	/** One request, streamed so the UI can show Claude thinking and writing as it happens. */
-	private async stream(signal?: AbortSignal): Promise<Anthropic.Message> {
-		for (let attempt = 0; ; attempt++) {
-			this.options.onEvent({type: 'request'});
-			const stream = this.options.client.messages.stream(
-				{
-					model: this.options.model,
-					// Thinking counts toward this too.
-					max_tokens: 64_000,
-					system: this.system,
-					tools: toolDefinitions,
-					messages: this.messages,
-					// Summaries instead of empty thinking blocks, so the user can see progress.
-					thinking: {type: 'adaptive', display: 'summarized'},
-					// The level recommended for agentic coding on Sonnet 5.5.
-					output_config: {effort: 'medium'},
-					// Caches the growing conversation too, so each turn re-reads it cheaply.
-					cache_control: {type: 'ephemeral'},
-				},
-				{signal},
-			);
-			stream.on('streamEvent', event => {
-				if (
-					event.type === 'content_block_start' &&
-					event.content_block.type === 'thinking'
-				) {
-					this.options.onEvent({type: 'thinking', delta: ''});
-				}
-			});
-			stream.on('thinking', delta =>
-				this.options.onEvent({type: 'thinking', delta}),
-			);
-			stream.on('text', delta =>
-				this.options.onEvent({type: 'text', delta}),
-			);
-
-			try {
-				return await stream.finalMessage();
-			} catch (error) {
-				// A tool input the SDK could not parse, or a dropped stream: send the turn again,
-				// twice at most. API errors (auth, rate limits, Ctrl+C) go to the caller.
-				if (
-					error instanceof Anthropic.APIError ||
-					signal?.aborted ||
-					attempt >= 2
-				)
-					throw error;
-				this.options.onEvent({type: 'retry'});
+	private stream(signal?: AbortSignal): Promise<Anthropic.Message> {
+		this.options.onEvent({type: 'request'});
+		const stream = this.options.client.messages.stream(
+			{
+				model: this.options.model,
+				// Thinking counts toward this too.
+				max_tokens: 64_000,
+				system: this.system,
+				tools: toolDefinitions,
+				messages: this.messages,
+				// Summaries instead of empty thinking blocks, so the user can see progress.
+				thinking: {type: 'adaptive', display: 'summarized'},
+				// The level recommended for agentic coding on Sonnet 5.5.
+				output_config: {effort: 'medium'},
+				// Caches the growing conversation too, so each turn re-reads it cheaply.
+				cache_control: {type: 'ephemeral'},
+			},
+			// Leave it to the user to repeat a failed request.
+			{signal, maxRetries: 0},
+		);
+		stream.on('streamEvent', event => {
+			if (
+				event.type === 'content_block_start' &&
+				event.content_block.type === 'thinking'
+			) {
+				this.options.onEvent({type: 'thinking', delta: ''});
 			}
-		}
+		});
+		stream.on('thinking', delta =>
+			this.options.onEvent({type: 'thinking', delta}),
+		);
+		stream.on('text', delta => this.options.onEvent({type: 'text', delta}));
+
+		return stream.finalMessage();
 	}
 }
 
@@ -239,7 +223,7 @@ export function systemPrompt(root: string, skills: Skill[]): string {
 
 Use read_directory to explore a folder, find_files to locate code, read_file to inspect it, and git_log for recent commits. You cannot edit files or run other commands. When a task needs that, tell the user exactly what to run or change.
 
-Look before you answer. Use the tools to learn what you need, and never invent files, commands or facts that the project does not show. While you work, the user sees each tool call and your short notes as progress. Your final message is the answer: make it complete on its own, in short, concrete Markdown.`;
+Ground project advice in the files and Git history. If the question is unrelated to the project, answer directly without inspecting files. The user sees your tool calls as progress. Make the final answer stand on its own in concise Markdown.`;
 
 	if (skills.length === 0) return base;
 
@@ -247,9 +231,7 @@ Look before you answer. Use the tools to learn what you need, and never invent f
 
 # Skills
 
-Skills are folders of instructions for specific tasks. The catalog below gives each skill's name, a description of when to use it, and the location of its SKILL.md.
-
-When the user's request matches a skill's description, read that skill's SKILL.md with read_file before you do anything else. Then follow its instructions exactly, including any wording or format it requires in your answer. Paths in a skill are relative to the skill's folder. Read the skill's other files only when its instructions point you to them. Do not read a skill that the request does not call for.
+Match the current request to the descriptions below. If a skill fits, read its SKILL.md with read_file first, unless its instructions are already in the conversation. Follow those instructions exactly, including any required wording and format. Resolve references relative to the skill directory and read only the supporting files you need. If no skill fits, answer normally without loading or applying one.
 
 ${skillCatalog(skills, root)}`;
 }

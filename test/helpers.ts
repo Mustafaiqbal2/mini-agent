@@ -36,6 +36,7 @@ type Block =
 	| {type: 'tool_use'; name: string; input: unknown};
 export type Turn =
 	| {content: Block[]; stop_reason: Anthropic.StopReason}
+	| {emptyStream: true}
 	| {status: number; message: string};
 
 export function read(file_path: string): Turn {
@@ -77,6 +78,10 @@ export async function fakeClaude(turns: Turn[]) {
 		}
 
 		res.writeHead(200, {'content-type': 'text/event-stream'});
+		if ('emptyStream' in turn) {
+			res.end();
+			return;
+		}
 		const send = (type: string, data: object) =>
 			res.write(
 				`event: ${type}\ndata: ${JSON.stringify({type, ...data})}\n\n`,

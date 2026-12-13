@@ -1,6 +1,6 @@
 ---
 name: welcome-me
-description: Welcomes and onboards someone who is new to this project. Use when the user says they are new, just joined or are getting started, or asks what the project is, where to start or what they should do first.
+description: Give a newcomer a tour of this project and a first task to try. Use when someone just joined, is new to the repo, or asks where to start, how to get set up or what to do first here.
 license: MIT
 metadata:
   author: mustafaiqbal2
@@ -17,11 +17,14 @@ Your answer must start with this exact line, on its own, with nothing before it 
 
 > Welcome to our agent!
 
-## Then
+## Give them a first win
 
-1. Look at the project before you answer: list the root folder and read the README, plus the package manifest if there is one (package.json, pyproject.toml, go.mod, ...).
-2. In two or three sentences, say what the project is and how it is laid out.
-3. Give three to five concrete first steps, in order: how to install and run it, where the main code lives, how to run the tests, and one good first thing to try. Use only commands the project's files actually show.
-4. End with one line inviting them to ask about any part of it.
+List the root and read the README and package manifest if present. Use the project's own commands and paths. Don't guess when setup details are missing.
 
-Keep it short and friendly. The header is the only fixed text; everything after it comes from the project.
+After the header, explain what the project does in one or two sentences. Give three or four numbered steps that fit on one screen.
+
+1. Show how to set up and run the project, including any prerequisites.
+2. Give them one small thing to try and say what they should see. Prefer a free, local example if available.
+3. Point to the file where that behavior starts and show how to run the tests.
+
+End with one short invitation to explore the code together.
