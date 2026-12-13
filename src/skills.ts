@@ -249,7 +249,8 @@ export async function skillContent(
 	].join('\n');
 }
 
-async function skillResources(skill: Skill): Promise<string[]> {
+/** A skill's other files, relative to its folder. They stay on disk until the instructions call for them. */
+export async function skillResources(skill: Skill): Promise<string[]> {
 	const files: string[] = [];
 	const walk = async (dir: string): Promise<void> => {
 		for (const entry of await readdir(dir, {withFileTypes: true})) {

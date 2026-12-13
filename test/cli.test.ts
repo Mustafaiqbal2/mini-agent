@@ -1,10 +1,13 @@
 import {spawn} from 'node:child_process';
+import {mkdir} from 'node:fs/promises';
+import path from 'node:path';
 import {once} from 'node:events';
 import {text} from 'node:stream/consumers';
 import {fileURLToPath} from 'node:url';
 import {describe, expect, it} from 'vitest';
 import {
 	fakeClaude,
+	read,
 	reply,
 	seen,
 	tempDir,
@@ -15,7 +18,12 @@ import {
 const cli = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
 
 /** Exercise the built CLI with a clean home, no inherited credentials and a loopback API. */
-async function run(args: string[], turns: Turn[] = [], stdin = '') {
+async function run(
+	args: string[],
+	turns: Turn[] = [],
+	stdin = '',
+	env: Record<string, string> = {},
+) {
 	const home = await tempDir();
 	const {client, requests} = await fakeClaude(turns);
 	const child = spawn(process.execPath, [cli, ...args], {
@@ -27,6 +35,7 @@ async function run(args: string[], turns: Turn[] = [], stdin = '') {
 			HOME: home,
 			ANTHROPIC_BASE_URL: client.baseURL,
 			ANTHROPIC_API_KEY: 'test-key',
+			...env,
 		},
 	});
 	child.stdin.end(stdin);
@@ -105,6 +114,73 @@ describe('CLI', () => {
 		expect(result.stdout).toContain('welcome-me');
 		expect(result.code).toBe(0);
 	});
+
+	it('shows the context tiers locally, before any skill is loaded', async () => {
+		const result = await run(['/context'], [reply('unexpected request')]);
+		expect(result.requests).toHaveLength(0);
+		expect(result.code).toBe(0);
+		expect(result.stdout).toMatch(
+			/Catalog\s+3 skills: name \+ description/,
+		);
+		expect(result.stdout).toMatch(/[-○] welcome-me\s+on disk/);
+		expect(result.stdout).toMatch(/internal-comms: 0 of 5 files\s+on disk/);
+	});
+
+	it('shows a skill and its opened resource in /context once Claude used them', async () => {
+		const result = await run(
+			['-q'],
+			[
+				read('.skills/internal-comms/SKILL.md'),
+				read('.skills/internal-comms/examples/3p-updates.md'),
+				reply('Update drafted.'),
+			],
+			'write a 3p update\n/context\n/exit\n',
+		);
+		expect(result.code).toBe(0);
+		expect(result.stdout).toMatch(/[+●] internal-comms\s+~\d/);
+		expect(result.stdout).toMatch(/[-○] welcome-me\s+on disk/);
+		expect(result.stdout).toMatch(
+			/internal-comms: 1 of 5 files\s+examples\/3p-updates\.md/,
+		);
+	});
+
+	it('ends a run with which skills loaded and which stayed on disk', async () => {
+		const result = await run(
+			['new to this project what should i do'],
+			[
+				read('.skills/welcome-me/SKILL.md'),
+				reply('> Welcome to our agent!'),
+			],
+		);
+		expect(result.code).toBe(0);
+		expect(result.stderr).toContain('welcome-me loaded');
+		expect(result.stderr).toContain('2 skills stayed on disk');
+	});
+
+	it.runIf(process.platform === 'win32')(
+		'undoes Git Bash turning "/context" into a path under the Git folder',
+		async () => {
+			const git = await tempDir();
+			await mkdir(path.join(git, 'usr', 'bin'), {recursive: true});
+			const env = {MSYSTEM: 'MINGW64', EXEPATH: path.join(git, 'bin')};
+			const context = await run(
+				[`${git.split(path.sep).join('/')}/context`],
+				[reply('unexpected request')],
+				'',
+				env,
+			);
+			expect(context.requests).toHaveLength(0);
+			expect(context.stdout).toContain('Catalog');
+			const typo = await run(
+				[`${git.split(path.sep).join('/')}/welcom-me`],
+				[reply('unexpected request')],
+				'',
+				env,
+			);
+			expect(typo.requests).toHaveLength(0);
+			expect(typo.stderr).toContain('Unknown command /welcom-me');
+		},
+	);
 
 	it.each([
 		['/welcom-me'],

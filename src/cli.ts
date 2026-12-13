@@ -2,13 +2,14 @@
 // mini-agent: a small coding agent for the terminal, on Claude Sonnet, that
 // implements Agent Skills. Run it in a project; its skills live in .skills/.
 
+import {existsSync} from 'node:fs';
 import {realpath, stat} from 'node:fs/promises';
 import {createInterface} from 'node:readline/promises';
 import * as ClaudeError from '@anthropic-ai/sdk/core/error';
 import meowHelp from 'cli-meow-help';
 import meow from 'meow';
-import {Agent, DEFAULT_MODEL} from './agent.js';
-import {discoverSkills, type Skill} from './skills.js';
+import {Agent, DEFAULT_MODEL, systemPrompt} from './agent.js';
+import {discoverSkills, skillCatalog, type Skill} from './skills.js';
 import * as ui from './ui.js';
 
 const flags = {
@@ -48,6 +49,7 @@ const help = meowHelp({
 	commands: {
 		'"<question>"': {desc: 'Ask one question and exit (same as -p)'},
 		'"/<skill> …"': {desc: 'Run a skill yourself, e.g. "/welcome-me"'},
+		'"/context"': {desc: 'Show what Claude has in context, tier by tier'},
 		'(none)': {desc: 'Start an interactive session'},
 	},
 	flags,
@@ -85,10 +87,24 @@ async function main(): Promise<number> {
 		throw new Error(`Cannot open project folder "${cwd}". Check --cwd.`);
 	}
 	const found = await discoverSkills(root);
-	const question = [print, ...cli.input].join(' ').trim();
+	const question = [print, ...cli.input]
+		.map(arg => arg && fromGitBash(arg))
+		.join(' ')
+		.trim();
 	if (cli.flags.skills || question === '/skills') {
 		ui.diagnostics(found, root);
 		ui.printSkills(found, root);
+		return 0;
+	}
+	const catalog = found.skills.length ? skillCatalog(found.skills, root) : '';
+	if (question === '/context') {
+		await ui.printContext({
+			system: systemPrompt(root, found.skills),
+			catalog,
+			skills: found.skills,
+			active: [],
+			resources: [],
+		});
 		return 0;
 	}
 
@@ -124,6 +140,16 @@ async function main(): Promise<number> {
 		if (command === '/exit' || command === '/quit') break;
 		if (command === '/skills' || command === '/help') {
 			ui.printSkills(found, root, agent.activeSkills);
+			continue;
+		}
+		if (command === '/context') {
+			await ui.printContext({
+				system: agent.systemText,
+				catalog,
+				skills: found.skills,
+				active: agent.activeSkills,
+				resources: agent.openedResources,
+			});
 			continue;
 		}
 		if (command === '/clear') {
@@ -180,6 +206,7 @@ async function* session(
 	const history: string[] = [];
 	const commands = [
 		'/skills',
+		'/context',
 		'/clear',
 		'/help',
 		'/exit',
@@ -232,6 +259,28 @@ async function readLine(
 	} finally {
 		rl.close();
 	}
+}
+
+/**
+ * Git Bash rewrites an argument like "/context" into "C:/Program Files/Git/context"
+ * before Node sees it. Turn our own slash commands back into what was typed.
+ */
+function fromGitBash(arg: string): string {
+	if (process.platform !== 'win32' || !process.env.MSYSTEM) return arg;
+	const slashes = (text: string) => text.replaceAll('\\', '/');
+	const roots = [process.env.EXEPATH, 'C:/Program Files/Git']
+		.filter((dir): dir is string => Boolean(dir))
+		.map(dir => slashes(dir).replace(/\/(?:usr\/)?bin\/?$/i, ''))
+		.filter(dir => existsSync(`${dir}/usr/bin`));
+	const typed = slashes(arg);
+	for (const root of roots) {
+		const prefix = `${root}/`.toLowerCase();
+		if (!typed.toLowerCase().startsWith(prefix)) continue;
+		const rest = arg.slice(prefix.length);
+		// One word, then the end or a space: a command, not a path into the Git folder.
+		if (/^[\w-]+(?:\s|$)/.test(rest)) return `/${rest}`;
+	}
+	return arg;
 }
 
 function explain(error: unknown): string {

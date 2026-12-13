@@ -121,6 +121,8 @@ class ToolError extends Error {}
 export class Toolbox {
 	/** Skills whose SKILL.md is in the conversation, by name. */
 	readonly active = new Set<string>();
+	/** Skill resources Claude has opened, as "skill/relative/path". */
+	readonly resources = new Set<string>();
 	/** Last read of each file window, to answer an unchanged re-read with a short note. */
 	private readonly seen = new Map<string, number>();
 
@@ -133,10 +135,13 @@ export class Toolbox {
 	/** Saves the state, so a turn that fails can be undone together with its messages. */
 	snapshot(): () => void {
 		const active = new Set(this.active);
+		const resources = new Set(this.resources);
 		const seen = new Map(this.seen);
 		return () => {
 			this.active.clear();
 			for (const name of active) this.active.add(name);
+			this.resources.clear();
+			for (const file of resources) this.resources.add(file);
 			this.seen.clear();
 			for (const [key, value] of seen) this.seen.set(key, value);
 		};
@@ -173,6 +178,7 @@ export class Toolbox {
 	/** Forgets everything, for a new conversation. */
 	reset(): void {
 		this.active.clear();
+		this.resources.clear();
 		this.seen.clear();
 	}
 
@@ -278,14 +284,11 @@ export class Toolbox {
 			? `lines ${offset}-${last} of ${lines.length}`
 			: count(lines.length, 'line');
 
-		return {
-			content,
-			detail,
-			kind: owner ? 'resource' : 'read',
-			target: owner
-				? `${owner.name}/${shortPath(file, owner.dir)}`
-				: shown,
-		};
+		const target = owner
+			? `${owner.name}/${shortPath(file, owner.dir)}`
+			: shown;
+		if (owner) this.resources.add(target);
+		return {content, detail, kind: owner ? 'resource' : 'read', target};
 	}
 
 	/** /name uses the same read and deduplication as model-driven activation. */

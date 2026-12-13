@@ -1,6 +1,7 @@
 // How mini-agent looks in the terminal. Progress goes to stderr and the answer
 // goes to stdout, so `mini-agent -p "…" > answer.md` saves only the answer.
 
+import {stat} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type {Readable, Writable} from 'node:stream';
@@ -11,15 +12,25 @@ import figures, {mainSymbols} from 'figures';
 import {createLogUpdate} from 'log-update';
 import wrapAnsi from 'wrap-ansi';
 import type {AgentEvent, RunResult, Usage} from './agent.js';
-import {shortPath, type Skill, type SkillSet} from './skills.js';
+import {
+	shortPath,
+	skillResources,
+	type Skill,
+	type SkillSet,
+} from './skills.js';
 
 if (process.env.NO_COLOR || process.env.TERM === 'dumb') {
 	chalk.level = err.level = 0;
 }
 
-const ACCENT = '#B19BFF';
+// Shades of Purple, Ahmad Awais's theme: purple for the interface, green for
+// what is loaded, yellow for the line a skill requires, cyan for code.
+const ACCENT = '#B362FF';
+const YELLOW = '#FAD000';
+const CODE = '#9EFFFF';
 const accent = err.hex(ACCENT);
-const mint = err.hex('#62D9B0');
+const mint = err.hex('#A5FF90');
+const yellow = err.hex(YELLOW);
 const unicode = figures.tick === mainSymbols.tick;
 const spinner = unicode ? spinners.dots : spinners.line;
 const tick = unicode ? '✓' : figures.tick;
@@ -137,12 +148,7 @@ export class RunView {
 		await write(process.stdout, `${styleAnswer(result.answer)}\n`);
 		if (this.quiet) return;
 
-		const loaded = this.loaded.size;
-		const parts = [
-			loaded
-				? mint(`${loaded}/${this.skills.length} skills loaded`)
-				: 'no skills loaded',
-		];
+		const parts = [contextSummary(this.skills, this.loaded)];
 		if (width() >= 66) {
 			const n = result.toolCalls;
 			if (n) parts.push(`${n} tool ${n === 1 ? 'call' : 'calls'}`);
@@ -166,6 +172,106 @@ export class RunView {
 	private elapsed(): string {
 		return `${((performance.now() - this.started) / 1000).toFixed(1)}s`;
 	}
+}
+
+/** The footer's first part: which skills Claude loaded, and how many stayed on disk. */
+export function contextSummary(skills: Skill[], loaded: Set<string>): string {
+	if (!skills.length) return 'no skills installed';
+	const waiting = skills.length - loaded.size;
+	const head = loaded.size
+		? mint(`${[...loaded].join(', ')} loaded`)
+		: 'no skill loaded';
+	if (!waiting) return head;
+	const rest = `${waiting} ${waiting === 1 ? 'skill' : 'skills'} stayed on disk`;
+	return `${head}${err.dim('  ·  ')}${err.dim(rest)}`;
+}
+
+/** Rough size for display, at about four characters per token. */
+function approxTokens(chars: number): string {
+	const n = Math.max(1, Math.round(chars / 4));
+	return n >= 1000 ? `~${(n / 1000).toFixed(1)}k tokens` : `~${n} tokens`;
+}
+
+/**
+ * /context: the spec's three tiers as they stand in this conversation. The
+ * catalog is always there; instructions and resources only once they are used.
+ */
+export async function printContext(info: {
+	system: string;
+	catalog: string;
+	skills: Skill[];
+	active: string[];
+	resources: string[];
+}): Promise<void> {
+	const purple = chalk.hex(ACCENT);
+	const green = chalk.hex('#A5FF90');
+	const on = unicode ? '●' : '+';
+	const off = unicode ? '○' : '-';
+	const label = (text: string, first: boolean) =>
+		first ? purple(text.padEnd(14)) : ' '.repeat(14);
+	const col = Math.max(30, ...info.skills.map(s => s.name.length + 18));
+	const row = (
+		head: string,
+		text: string,
+		size: string,
+		paint = (t: string) => t,
+	) => `  ${head}${paint(text.padEnd(col))}${chalk.dim(size)}`;
+	const n = info.skills.length;
+	const lines = [
+		`  ${chalk.bold('What Claude has in context')}`,
+		'',
+		row(
+			label('System prompt', true),
+			'rules and tools',
+			approxTokens(info.system.length - info.catalog.length),
+		),
+		row(
+			label('Catalog', true),
+			n
+				? `${n} ${n === 1 ? 'skill' : 'skills'}: name + description`
+				: 'no skills installed',
+			n ? approxTokens(info.catalog.length) : '',
+		),
+	];
+	for (const [i, skill] of info.skills.entries()) {
+		const head = label('Instructions', i === 0);
+		if (info.active.includes(skill.name)) {
+			const size = await stat(skill.location).then(
+				s => s.size,
+				() => 0,
+			);
+			lines.push(
+				row(head, `${on} ${skill.name}`, approxTokens(size), green),
+			);
+		} else {
+			lines.push(row(head, `${off} ${skill.name}`, 'on disk', chalk.dim));
+		}
+	}
+	let first = true;
+	for (const skill of info.skills) {
+		const files = await skillResources(skill).catch(() => [] as string[]);
+		if (!files.length) continue;
+		const opened = files.filter(file =>
+			info.resources.includes(`${skill.name}/${file}`),
+		);
+		const text = `${opened.length ? on : off} ${skill.name}: ${opened.length} of ${files.length} files`;
+		lines.push(
+			row(
+				label('Resources', first),
+				text,
+				opened.length ? opened.join(', ') : 'on disk',
+				opened.length ? green : chalk.dim,
+			),
+		);
+		first = false;
+	}
+	lines.push(
+		'',
+		chalk.dim(
+			'  Skills load when used, and their files only when the instructions ask.',
+		),
+	);
+	await write(process.stdout, `\n${lines.join('\n')}\n\n`);
 }
 
 function stepLine(event: Extract<AgentEvent, {type: 'tool'}>): string {
@@ -204,7 +310,7 @@ export function styleAnswer(text: string): string {
 			continue;
 		}
 		if (inFence) {
-			lines.push(chalk.cyan(`  ${line}`));
+			lines.push(chalk.hex(CODE)(`  ${line}`));
 			continue;
 		}
 		if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) {
@@ -213,7 +319,7 @@ export function styleAnswer(text: string): string {
 		}
 		// Leave the exact wording and line breaks of quotes to the skill.
 		if (/^\s*>/.test(line)) {
-			lines.push(chalk.hex(ACCENT)(line));
+			lines.push(chalk.hex(YELLOW).bold(line));
 			continue;
 		}
 		const hang = /^\s*(?:[-*]|\d+\.)\s/.exec(line)?.[0].length ?? 0;
@@ -245,7 +351,7 @@ function inline(text: string): string {
 	return text.replace(
 		/`([^`]+)`|\*\*(.+?)\*\*|\[([^\]]+)\]\(([^)\s]+)\)/g,
 		(_, code?: string, bold?: string, label?: string, url?: string) => {
-			if (code !== undefined) return chalk.cyan(code);
+			if (code !== undefined) return chalk.hex(CODE)(code);
 			if (bold !== undefined) return chalk.bold(inline(bold));
 			return `${chalk.underline(label)} ${chalk.dim(`(${url})`)}`;
 		},
@@ -279,17 +385,17 @@ export function banner(info: {
 	const logo = process.stderr.isTTY && unicode && width() >= 54;
 	const lines = logo
 		? [
-				`  ${accent('▄▀▀▄')}${mint('▀▀▄')}  ${name}  ${err.dim('·')}  ${model}`,
-				`  ${accent('█  █')}${mint('  █')}  ${err.dim(dir)}  ${err.dim('·')}  ${count}`,
+				`  ${accent('▄▀▀▄')}${yellow('▀▀▄')}  ${name}  ${err.dim('·')}  ${model}`,
+				`  ${accent('█  █')}${yellow('  █')}  ${err.dim(dir)}  ${err.dim('·')}  ${count}`,
 			]
 		: [`  ${name}  ${model}`, `  ${err.dim(dir)}  ·  ${count}`];
 	if (info.interactive) {
 		lines.push(
 			'',
 			'  Ask about this project or pick a skill.',
-			width() < 48
-				? accent('  /skills    /clear    /exit')
-				: `  ${accent('/skills')} browse   ${accent('/clear')} reset   ${accent('/exit')} quit`,
+			width() < 76
+				? accent('  /skills   /context   /clear   /exit')
+				: `  ${accent('/skills')} browse   ${accent('/context')} what Claude sees   ${accent('/clear')} reset   ${accent('/exit')} quit`,
 		);
 	}
 	process.stderr.write(`\n${lines.join('\n')}\n\n`);

@@ -60,6 +60,16 @@ export class Agent {
 		return [...this.toolbox.active];
 	}
 
+	/** Skill resources Claude has opened this session, as "skill/relative/path". */
+	get openedResources(): string[] {
+		return [...this.toolbox.resources];
+	}
+
+	/** The system prompt, so /context can measure what Claude sees before any skill loads. */
+	get systemText(): string {
+		return this.system[0]!.text;
+	}
+
 	/** Starts a new conversation. */
 	reset(): void {
 		this.messages = [];
