@@ -26,7 +26,7 @@ From an existing checkout, `npm ci` installs and builds the CLI. Run `node dist/
 
 To see a skill use a supporting file, try `write a 3P update for the CLI team for Dec 7-11: we shipped skill discovery, next is streaming, no blockers`. Look for **internal-comms** followed by `examples/3p-updates.md`.
 
-Every answer ends with one line saying which skills loaded and how many stayed on disk, followed by tool calls, tokens and time.
+Every answer ends with one line saying which skills that question loaded, which earlier ones are still in context and how many stayed on disk, followed by tool calls, tokens and time. Ask about the weather after the welcome question and it says `no skill loaded · welcome-me still in context`.
 
 ## See what Claude has in context
 
@@ -50,11 +50,16 @@ After the 3P update, `internal-comms` turns green with its size, and its resourc
 
 `node dist/cli.js` opens a full-screen session built on [Ink](https://github.com/vadimdemedes/ink), the React renderer behind Claude Code and Command Code's own CLI. It follows their conventions, so it should feel familiar:
 
+- **A short introduction plays first.** Over a field of stars, a terminal window types out what mini-agent is, the three tiers it loads skills in, and then loops through example questions with the skill each one loads. Enter starts, Esc skips, and any other key fast-forwards. `/intro` plays it again, and `--no-intro` (or `MINI_AGENT_NO_INTRO=1`) turns it off.
+- **The composer stays at the bottom.** The conversation scrolls above it: PgUp and PgDn or the mouse wheel scroll back, and a marker says how much is below. Shift+drag selects text. When you quit, the conversation is printed to the normal screen so it stays in your scrollback.
+- **Your prompts stand out.** Each one sits in its own highlighted block with a yellow bar and the time, and Claude's side of the turn is indented under its own header, so the start of every turn is easy to find.
+- **Panels close with Esc.** `/help` and `/context` open in place of the composer and close with Esc, Enter or `q`, so they never fill the transcript. Errors such as an unknown command show briefly in the footer instead.
+
 - **`/` opens the command menu.** It fuzzy-matches commands and skills by name and description, so `/tour` finds `welcome-me`. Enter runs the highlighted entry and Tab completes it so you can add text.
 - **`@` mentions a file.** The menu searches the project's files (respecting `.gitignore`) and inserts the path.
 - **`/skills` opens a browser.** Use ↑↓ to see each skill's description, scope, path and supporting files, and whether it is in context. Enter drafts the command without running it. Browsing never calls Claude, so it works without an API key.
 - **While Claude works** you see its thinking summaries, each tool call and its result, and the answer streaming in as formatted Markdown with highlighted code and tables. Esc interrupts, and anything you type meanwhile is queued for when it finishes.
-- **The composer** has a real cursor, history on ↑↓, multi-line input with `\` + Enter or Alt+Enter, and collapses big pastes into one token. `?` shows every shortcut. Ctrl+C twice exits with a summary of the session.
+- **The composer** has a real cursor, history on ↑↓, multi-line input with `\` + Enter or Alt+Enter (Shift+Enter in kitty, WezTerm and Ghostty), and collapses big pastes into one token. `?` shows every shortcut. Ctrl+C twice exits with a summary of the session.
 
 The footer shows which skills are loaded (`○○●`), the model, the branch and the size of the last request. The window title shows when Claude is working.
 

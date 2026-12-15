@@ -6,6 +6,8 @@ import {COMMANDS} from '../src/app/components.js';
 import {Composer, type MenuItem} from '../src/app/Composer.js';
 import {App} from '../src/app/App.js';
 import {Editor, layout} from '../src/app/editor.js';
+import {Intro} from '../src/app/Intro.js';
+import {isTerminalReport, wheel} from '../src/app/terminal.js';
 import {explain} from '../src/errors.js';
 import {preloadMarkdown, renderMarkdown, splitStable} from '../src/markdown.js';
 import {discoverSkills, skillCatalog} from '../src/skills.js';
@@ -93,7 +95,7 @@ describe('composer', () => {
 
 	it('completes with Tab so the user can add to the command', async () => {
 		const {stdin, lastFrame, onSubmit} = composer(await items());
-		await type(stdin, '/', 'i', 'n', 't', '\t');
+		await type(stdin, '/', 'i', 'n', 't', 'e', '\t');
 		expect(strip(lastFrame())).toContain('/internal-comms');
 		await type(stdin, 'f', 'o', 'r', ' ', 'Q', '3', '\r');
 		expect(onSubmit).toHaveBeenCalledWith('/internal-comms for Q3');
@@ -138,7 +140,9 @@ describe('markdown', () => {
 			),
 		);
 		expect(out.split('\n')[0]).toBe('> Welcome to our agent!');
-		expect(out).toContain(`${sym.bullet} Run npm test`);
+		expect(out).toMatch(
+			new RegExp(`${sym.bullet.replace('*', '\\*')} Run +npm test`),
+		);
 	});
 
 	it('prints finished paragraphs while the rest streams, but never splits a code block', () => {
@@ -147,56 +151,158 @@ describe('markdown', () => {
 	});
 });
 
+async function app(turns: Parameters<typeof fakeClaude>[0] = []) {
+	const {skills} = await catalog;
+	const {client, requests} = await fakeClaude(turns);
+	const listeners = new Set<(event: AgentEvent) => void>();
+	const agent = new Agent({
+		client,
+		root,
+		skills,
+		model: 'claude-sonnet-5-5',
+		onEvent: event => listeners.forEach(listener => listener(event)),
+	});
+	const view = render(
+		<App
+			agent={agent}
+			subscribe={listener => {
+				listeners.add(listener);
+				return () => listeners.delete(listener);
+			}}
+			skills={skills}
+			root={root}
+			model="claude-sonnet-5-5"
+			catalog={skillCatalog(skills, root)}
+			explain={explain}
+			welcome={{
+				version: '3.0.0',
+				model: 'Sonnet 5.5',
+				skills,
+				dir: root,
+				diagnostics: [],
+			}}
+		/>,
+	);
+	const send = async (text: string) => {
+		for (const char of text) view.stdin.write(char);
+		await tick();
+		view.stdin.write('\r');
+		await tick(80);
+	};
+	return {...view, requests, send};
+}
+
 describe('app', () => {
 	it('runs a question end to end: the skill loads, the answer and the summary print', async () => {
-		const {skills} = await catalog;
-		const answer = '> Welcome to our agent!\n\nStart with `npm test`.';
-		const {client, requests} = await fakeClaude([
+		const {frames, requests, send} = await app([
 			read('.skills/welcome-me/SKILL.md'),
-			reply(answer),
+			reply('> Welcome to our agent!\n\nStart with `npm test`.'),
 		]);
-		const listeners = new Set<(event: AgentEvent) => void>();
-		const agent = new Agent({
-			client,
-			root,
-			skills,
-			model: 'claude-sonnet-5-5',
-			onEvent: event => listeners.forEach(listener => listener(event)),
-		});
-		const {stdin, frames} = render(
-			<App
-				agent={agent}
-				subscribe={listener => {
-					listeners.add(listener);
-					return () => listeners.delete(listener);
-				}}
-				skills={skills}
-				root={root}
-				model="claude-sonnet-5-5"
-				catalog={skillCatalog(skills, root)}
-				explain={explain}
-				welcome={{
-					version: '3.0.0',
-					model: 'Sonnet 5.5',
-					skills,
-					dir: root,
-					diagnostics: [],
-				}}
-			/>,
-		);
-		for (const char of 'new here') stdin.write(char);
-		await tick();
-		stdin.write('\r');
+		await send('new here');
 		await vi.waitFor(
 			() =>
 				expect(strip(frames.join('\n'))).toContain('welcome-me loaded'),
-			{
-				timeout: 5000,
-			},
+			{timeout: 5000},
 		);
 		const screen = strip(frames.join('\n'));
-		expect(screen).toContain('Skill welcome-me');
+		expect(screen).toMatch(/SKILL +welcome-me/);
+		expect(screen).toMatch(/You +\d\d:\d\d/);
+		expect(screen).toContain('Claude');
 		expect(screen).toContain('Welcome to our agent!');
 		expect(requests).toHaveLength(2);
+	});
+
+	it('opens /context and /help as panels that Esc closes, and keeps them out of the transcript', async () => {
+		const {stdin, lastFrame, send, requests} = await app();
+		await send('/context');
+		await vi.waitFor(() => expect(strip(lastFrame())).toContain('CONTEXT'));
+		expect(strip(lastFrame())).toContain('esc to close');
+		expect(strip(lastFrame())).toMatch(/Catalog +\d skills/);
+		stdin.write('\x1b');
+		await vi.waitFor(() =>
+			expect(strip(lastFrame())).not.toContain('CONTEXT'),
+		);
+		expect(strip(lastFrame())).toContain('Ask about this project');
+		await send('/help');
+		await vi.waitFor(() => expect(strip(lastFrame())).toContain('HELP'));
+		stdin.write('\x1b');
+		await vi.waitFor(() =>
+			expect(strip(lastFrame())).not.toContain('HELP'),
+		);
+		expect(requests).toHaveLength(0);
+	});
+
+	it('says a later turn loaded nothing, even with a skill still in context', async () => {
+		const {frames, send} = await app([
+			read('.skills/welcome-me/SKILL.md'),
+			reply('> Welcome to our agent!\n\nStart with `npm test`.'),
+			reply("I can't check the weather from here."),
+		]);
+		await send('new here');
+		await vi.waitFor(
+			() =>
+				expect(strip(frames.join('\n'))).toContain('welcome-me loaded'),
+			{timeout: 5000},
+		);
+		await send("what's the weather?");
+		await vi.waitFor(
+			() => expect(strip(frames.join('\n'))).toContain('no skill loaded'),
+			{timeout: 5000},
+		);
+		expect(strip(frames.at(-1)!)).toContain('welcome-me still in context');
+	});
+
+	it('shows an unknown command in the footer until the next key', async () => {
+		const {stdin, lastFrame, send} = await app();
+		await send('/nope');
+		expect(strip(lastFrame())).toContain('Unknown command /nope');
+		stdin.write('a');
+		await tick(80);
+		expect(strip(lastFrame())).not.toContain('Unknown command');
+	});
+});
+
+describe('intro', () => {
+	const props = {
+		columns: 100,
+		rows: 40,
+		skills: ['welcome-me', 'internal-comms'],
+	};
+
+	it('types out what mini-agent is, and any key skips to the end', async () => {
+		const onDone = vi.fn();
+		const {stdin, lastFrame} = render(<Intro {...props} onDone={onDone} />);
+		await tick(120);
+		expect(strip(lastFrame())).toContain('esc to skip');
+		stdin.write('x');
+		await vi.waitFor(() => expect(strip(lastFrame())).toContain('Enter'));
+		const screen = strip(lastFrame());
+		expect(screen).toContain('Agent Skills spec');
+		expect(screen).toMatch(/Catalog +every skill's name and description/);
+		expect(onDone).not.toHaveBeenCalled();
+		stdin.write('\r');
+		expect(onDone).toHaveBeenCalledOnce();
+	});
+
+	it('closes on Esc at any point', async () => {
+		const onDone = vi.fn();
+		const {stdin} = render(<Intro {...props} onDone={onDone} />);
+		await tick(60);
+		stdin.write('\x1b');
+		await vi.waitFor(() => expect(onDone).toHaveBeenCalledOnce());
+	});
+});
+
+describe('terminal reports', () => {
+	it('tells mouse reports and query replies apart from typing', () => {
+		expect(isTerminalReport('[?0u')).toBe(true);
+		expect(isTerminalReport('[<64;20;10M')).toBe(true);
+		expect(isTerminalReport('[?')).toBe(false);
+		expect(isTerminalReport('u')).toBe(false);
+		expect(wheel('[<64;20;10M')).toBe(-1);
+		expect(wheel('[<65;3;4M')).toBe(1);
+		expect(wheel('[<80;3;4M')).toBe(-1);
+		expect(wheel('[<0;3;4M')).toBe(0);
+		expect(wheel('hello')).toBe(0);
 	});
 });

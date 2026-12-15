@@ -3,30 +3,60 @@
 import {readFileSync} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {render} from 'ink';
+import {render, renderToString} from 'ink';
 import {preloadMarkdown} from '../markdown.js';
-import {App, type AppProps} from './App.js';
+import {App, type AppProps, Transcript} from './App.js';
+import type {Item} from './model.js';
+import {kittyTerminal, MOUSE_OFF} from './terminal.js';
 
 export async function startApp(
 	props: AppProps,
 	afterFirstFrame?: () => void,
 ): Promise<void> {
-	const instance = render(<App {...props} />, {
+	const session = {items: [] as Item[]};
+	const restore = () => process.stdout.write(MOUSE_OFF);
+	process.once('exit', restore);
+	const instance = render(<App {...props} session={session} />, {
 		exitOnCtrlC: false,
 		maxFps: 60,
 		incrementalRendering: true,
-		// Lets terminals that support it (kitty, WezTerm, Ghostty) report Shift+Enter.
-		kittyKeyboard: {mode: 'auto', flags: ['disambiguateEscapeCodes']},
+		// A full-screen session, like other terminal agents: the composer stays
+		// at the bottom and nothing is left behind on the screen.
+		alternateScreen: true,
+		// Only terminals known to support it are asked to report Shift+Enter:
+		// a query to any other can be answered late, straight into the composer.
+		...(kittyTerminal()
+			? {
+					kittyKeyboard: {
+						mode: 'enabled' as const,
+						flags: ['disambiguateEscapeCodes' as const],
+					},
+				}
+			: {}),
 	});
-	// Heavier modules load once the first frame is on screen and Ink has
-	// finished asking the terminal about its keyboard (200 ms), so a key
-	// pressed at startup is never caught in between.
+	// Heavier modules load once the first frame is on screen.
 	setTimeout(() => {
 		afterFirstFrame?.();
 		void preloadMarkdown();
 	}, 250);
 	await instance.waitUntilExit();
+	restore();
 	process.stdout.write('\x1b]0;\x07');
+	// Back on the normal screen, the conversation is printed once more so it
+	// stays in the scrollback after the session ends.
+	const columns = process.stdout.columns || 80;
+	const kept = session.items.filter(item => item.kind !== 'welcome');
+	if (kept.length)
+		process.stdout.write(
+			renderToString(
+				<Transcript
+					items={kept}
+					columns={columns}
+					welcome={props.welcome}
+				/>,
+				{columns},
+			) + '\n',
+		);
 	// The console handle Ink read from can keep Node alive on Windows.
 	process.stdin.pause();
 	process.stdin.unref?.();

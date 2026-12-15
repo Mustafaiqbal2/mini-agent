@@ -33,6 +33,11 @@ const flags = {
 		default: false,
 		desc: 'Print only the answer',
 	},
+	intro: {
+		type: 'boolean',
+		default: true,
+		desc: 'Play the short introduction when the session starts (--no-intro to skip)',
+	},
 	skills: {
 		type: 'boolean',
 		default: false,
@@ -50,6 +55,7 @@ const COMMANDS = [
 		description: 'Show what Claude has in context, tier by tier',
 	},
 	{name: 'clear', description: 'Start a new conversation'},
+	{name: 'intro', description: 'Play the introduction again'},
 	{name: 'help', description: 'Show commands, skills and keys'},
 	{name: 'exit', description: 'Quit'},
 ];
@@ -166,6 +172,7 @@ async function main(): Promise<number> {
 				model,
 				catalog,
 				explain,
+				intro: cli.flags.intro && !process.env['MINI_AGENT_NO_INTRO'],
 				welcome: {
 					version: cli.pkg.version ?? '',
 					model: ui.modelName(model),

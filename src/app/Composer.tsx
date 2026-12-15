@@ -10,6 +10,7 @@ import {
 	useBoxMetrics,
 	useCursor,
 	useInput,
+	useAnimation,
 	usePaste,
 	useWindowSize,
 } from 'ink';
@@ -22,9 +23,11 @@ import {
 	useState,
 } from 'react';
 import {hex, sym, unicode} from '../theme.js';
-import {SHORTCUTS} from './components.js';
+import {mix, SHORTCUTS} from './components.js';
 import {Editor, layout} from './editor.js';
 import {projectFiles} from './files.js';
+import type {Toast} from './model.js';
+import {isTerminalReport} from './terminal.js';
 
 export type MenuItem = {
 	name: string;
@@ -50,6 +53,8 @@ export type ComposerProps = {
 	isActive: boolean;
 	/** Text to put in the box, e.g. a skill picked in the browser. */
 	draft?: {text: string; id: number};
+	/** A message for the footer; the next key press or a few seconds clear it. */
+	toast?: Toast;
 	onSubmit: (text: string) => void;
 	onInterrupt: () => void;
 	onExit: () => void;
@@ -69,7 +74,22 @@ export function Composer(props: ComposerProps) {
 		exitArmed: false,
 		shortcuts: false,
 		pastes: new Map<string, string>(),
+		toastSeen: 0,
 	}).current;
+	const toast =
+		props.toast && props.toast.id !== state.toastSeen
+			? props.toast
+			: undefined;
+	useEffect(() => {
+		if (!props.toast) return;
+		const timer = setTimeout(() => {
+			state.toastSeen = props.toast!.id;
+			redraw();
+		}, 6000);
+		return () => clearTimeout(timer);
+	}, [props.toast?.id]);
+	// While Claude works, the border breathes between purple and pink.
+	const {time} = useAnimation({interval: 80, isActive: running});
 	const [files, setFiles] = useState<string[] | undefined>();
 	const loading = useRef(false);
 	const exitTimer = useRef<NodeJS.Timeout>(undefined);
@@ -214,6 +234,7 @@ export function Composer(props: ComposerProps) {
 
 	useInput(
 		(input, key) => {
+			if (isTerminalReport(input)) return;
 			const open = menu();
 			if (key.ctrl && input === 'c') {
 				if (running) props.onInterrupt();
@@ -300,6 +321,7 @@ export function Composer(props: ComposerProps) {
 				edited();
 			}
 			if (!key.escape) state.escAt = 0;
+			if (props.toast) state.toastSeen = props.toast.id;
 			redraw();
 		},
 		{isActive: props.isActive},
@@ -333,12 +355,14 @@ export function Composer(props: ComposerProps) {
 	const ref = useRef<DOMElement>(null);
 	const metrics = useBoxMetrics(ref as never);
 	const {setCursorPosition} = useCursor();
-	// Set during render: Ink applies it when this frame is committed.
+	// Set during render: Ink applies it when this frame is committed. The
+	// cursor is placed on the whole screen, so add up where each parent sits.
+	const at = origin(ref.current);
 	setCursorPosition(
 		props.isActive && metrics.hasMeasured
 			? {
-					x: metrics.left + 4 + (editor.value ? cursor.column : 0),
-					y: metrics.top + 1 + (editor.value ? cursor.row : 0),
+					x: at.x + 4 + (editor.value ? cursor.column : 0),
+					y: at.y + 1 + (editor.value ? cursor.row : 0),
 				}
 			: undefined,
 	);
@@ -351,10 +375,18 @@ export function Composer(props: ComposerProps) {
 		<Box ref={ref} flexDirection="column" marginTop={1}>
 			<Box
 				borderStyle="round"
-				borderColor={running ? hex.faint : hex.accent}
+				borderColor={
+					running
+						? mix(
+								hex.accent,
+								hex.pink,
+								(1 - Math.cos(time / 450)) / 2,
+							)
+						: hex.accent
+				}
 				paddingX={1}
 			>
-				<Text color={running ? hex.faint : hex.accent} bold>
+				<Text color={running ? hex.pink : hex.accent} bold>
 					{sym.pointer}{' '}
 				</Text>
 				<Box flexDirection="column" flexGrow={1}>
@@ -384,7 +416,20 @@ export function Composer(props: ComposerProps) {
 				<Box paddingX={2} justifyContent="space-between" gap={2}>
 					<Box flexShrink={0}>
 						<Text>
-							{state.exitArmed ? (
+							{toast ? (
+								<Text
+									color={
+										toast.tone === 'error'
+											? hex.pink
+											: hex.mint
+									}
+								>
+									{toast.tone === 'error'
+										? sym.cross
+										: sym.tick}{' '}
+									{toast.text}
+								</Text>
+							) : state.exitArmed ? (
 								<Text color={hex.yellow}>
 									Press Ctrl+C again to exit
 								</Text>
@@ -402,7 +447,7 @@ export function Composer(props: ComposerProps) {
 							)}
 						</Text>
 					</Box>
-					<Box flexShrink={1}>{props.status}</Box>
+					{toast ? null : <Box flexShrink={1}>{props.status}</Box>}
 				</Box>
 			)}
 		</Box>
@@ -560,12 +605,26 @@ function MenuView({
 	);
 }
 
+/** Where a box sits on the screen, from the last layout. */
+function origin(node: DOMElement | null | undefined): {
+	x: number;
+	y: number;
+} {
+	let x = 0;
+	let y = 0;
+	for (let at = node; at?.yogaNode; at = at.parentNode) {
+		x += at.yogaNode.getComputedLeft();
+		y += at.yogaNode.getComputedTop();
+	}
+	return {x, y};
+}
+
 function Shortcuts({columns}: {columns: number}) {
 	const half = Math.ceil(SHORTCUTS.length / 2);
 	const twoColumns = columns >= 70;
 	const cell = ([key, text]: [string, string]) => (
 		<Text key={key}>
-			<Text color={hex.code}>{key.padEnd(9)}</Text>
+			<Text color={hex.code}>{key.padEnd(12)}</Text>
 			<Text color={hex.muted}>{text}</Text>
 		</Text>
 	);

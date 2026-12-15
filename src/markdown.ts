@@ -3,7 +3,8 @@
 // Quote lines print exactly as written, so `> Welcome to our agent!` keeps its `>`.
 
 import chalk from 'chalk';
-import type {Marked, Tokens} from 'marked';
+import type {Marked, Token, Tokens} from 'marked';
+import wrapAnsi from 'wrap-ansi';
 import {hex, sym, unicode} from './theme.js';
 
 type Libraries = {
@@ -75,9 +76,14 @@ function parser(width: number): Marked {
 				emoji: false,
 				showSectionPrefix: false,
 				unescape: true,
-				firstHeading: c(hex.accent).bold,
-				heading: c(hex.orange).bold,
-				codespan: c(hex.code),
+				firstHeading: (text: string) =>
+					c(hex.accent)(unicode ? '▌ ' : '# ') +
+					c(hex.accent).bold(text),
+				heading: (text: string) =>
+					c(hex.orange)(unicode ? '▍ ' : '# ') +
+					c(hex.orange).bold(text),
+				codespan: (text: string) =>
+					chalk.bgHex(hex.panel).hex(hex.code)(` ${text} `),
 				code: c(hex.code),
 				strong: chalk.bold,
 				em: chalk.italic,
@@ -111,6 +117,59 @@ function parser(width: number): Marked {
 				const lines = token.raw.trimEnd().split('\n');
 				return `${lines.map(line => c(hex.yellow).bold(line)).join('\n')}\n\n`;
 			},
+			// Lists get a hanging indent, so wrapped lines stay under their text.
+			list(token: Tokens.List) {
+				const handled = (t: Token) =>
+					['text', 'paragraph', 'space', 'list'].includes(t.type);
+				if (token.items.some(item => !item.tokens.every(handled)))
+					return false;
+				const start = Number(token.start) || 1;
+				const marks = token.items.map((_, i) =>
+					token.ordered ? `${start + i}.` : sym.bullet,
+				);
+				const markWidth = Math.max(...marks.map(m => m.length));
+				const room = Math.max(10, width - 3 - markWidth);
+				const pad = ' '.repeat(markWidth + 1);
+				const items = token.items.map((item, i) => {
+					const text = item.tokens
+						.filter(
+							t => t.type === 'text' || t.type === 'paragraph',
+						)
+						.map(t =>
+							'tokens' in t && t.tokens
+								? this.parser.parseInline(t.tokens)
+								: (t as Tokens.Text).text,
+						)
+						.join('\n');
+					const mark = c(hex.accent)(marks[i]!.padStart(markWidth));
+					const lines = wrapAnsi(text, room, {trim: true})
+						.split('\n')
+						.map(
+							(line, n) => `  ${n ? pad.slice(1) : mark} ${line}`,
+						);
+					// A nested list sits under the text of its item.
+					for (const nested of item.tokens.filter(
+						t => t.type === 'list',
+					)) {
+						const raw = nested.raw.replace(
+							new RegExp(
+								`^ {0,${/^ */.exec(nested.raw)![0].length}}`,
+								'gm',
+							),
+							'',
+						);
+						const inner = parser(width - pad.length).parse(raw, {
+							async: false,
+						});
+						for (const line of inner
+							.replace(/\n+$/, '')
+							.split('\n'))
+							lines.push(pad + line);
+					}
+					return lines.join('\n');
+				});
+				return `${items.join('\n')}\n\n`;
+			},
 			// marked-terminal drops the inline formatting of tight list items.
 			text(token: Tokens.Text | Tokens.Escape) {
 				if ('tokens' in token && token.tokens?.length)
@@ -125,17 +184,20 @@ function parser(width: number): Marked {
 
 /** Markdown as it should look in a terminal `width` columns wide. */
 export function renderMarkdown(text: string, width = 80): string {
-	if (!chalk.level || !libraries) return text;
+	if (!chalk.level || !libraries) return text.replace(/^\n+|\n+$/g, '');
 	const out = parser(Math.max(20, width)).parse(text, {async: false});
 	return polish(out).replace(/\n+$/, '');
 }
 
-/** Bullets and numbers in the accent colour, and a thin rule for `---`. */
+/** Bullets and numbers in the accent colour, purple table borders, and a thin rule for `---`. */
 function polish(text: string): string {
 	const accent = c(hex.accent);
+	// cli-table3 draws borders in grey; Shades of Purple's faint purple fits better.
+	const [border = ''] = c(hex.faint)('|').split('|');
 	return text
 		.split('\n')
 		.map(line => {
+			line = line.replaceAll('\x1b[90m', border);
 			const plain = line.replace(/\x1b\[[0-9;]*m/g, '');
 			if (/^-{3,}$/.test(plain.trim()))
 				return c(hex.faint)((unicode ? '─' : '-').repeat(plain.length));

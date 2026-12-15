@@ -21,6 +21,8 @@ export const hex = {
 	/** Hints and borders that should stay out of the way. */
 	faint: '#6C5FA8',
 	panel: '#2D2B55',
+	/** Behind the user's own prompts, so each turn is easy to find again. */
+	userBg: '#33286E',
 	deep: '#1E1E3F',
 	white: '#FFFFFF',
 };
@@ -37,6 +39,8 @@ export const unicode = figures.tick === mainSymbols.tick;
 
 export const sym = {
 	pointer: unicode ? '❯' : '>',
+	down: unicode ? '↓' : 'v',
+	bar: unicode ? '▌' : '|',
 	bullet: unicode ? '•' : '*',
 	on: unicode ? '●' : '+',
 	off: unicode ? '○' : '-',

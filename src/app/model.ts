@@ -25,13 +25,18 @@ export type ContextTier = {
 
 export type ItemBody =
 	| {kind: 'welcome'}
-	| {kind: 'user'; text: string}
+	| {kind: 'user'; text: string; time: string}
+	/** Opens Claude's side of a turn. */
+	| {kind: 'claude'}
 	| {kind: 'markdown'; text: string}
 	| {kind: 'thought'; headline: string; seconds: number}
 	| {kind: 'tool'; event: ToolEvent}
 	| {
 			kind: 'summary';
+			/** Skills this turn loaded. */
 			loaded: string[];
+			/** Skills an earlier turn loaded, still in context. */
+			kept?: string[];
 			waiting: number;
 			toolCalls: number;
 			tokens: number;
@@ -39,15 +44,24 @@ export type ItemBody =
 	  }
 	| {kind: 'notice'; tone: 'info' | 'warn' | 'error'; text: string}
 	| {kind: 'interrupted'}
-	| {kind: 'help'}
-	| {
-			kind: 'context';
-			tiers: ContextTier[];
-			total: number;
-			conversation: number;
-	  }
-	| {kind: 'divider'; text: string}
 	| {kind: 'goodbye'; stats: Stats; model: string};
+
+/** Panels that sit above the composer until Esc closes them; they never enter the transcript. */
+export type Panel =
+	| {kind: 'help'}
+	| {kind: 'context'; tiers: ContextTier[]; conversation: number};
+
+/** A short message in the footer that goes away on the next key press. */
+export type Toast = {tone: 'info' | 'error'; text: string; id: number};
+
+/** The time of day as 14:05. */
+export function clock(date = new Date()): string {
+	return (
+		`${date.getHours()}`.padStart(2, '0') +
+		':' +
+		`${date.getMinutes()}`.padStart(2, '0')
+	);
+}
 
 export type Item = ItemBody & {id: number};
 

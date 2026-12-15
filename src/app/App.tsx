@@ -1,25 +1,56 @@
-// The interactive session. Finished output goes to <Static> once and stays in
-// the terminal's scrollback; only the live run and the composer redraw.
+// The interactive session, full screen: the transcript scrolls in the space
+// above, the composer stays at the bottom, and panels open in its place until
+// Esc closes them. When the session ends the transcript is printed to the
+// normal screen, so it stays in the terminal's scrollback.
 
-import {Box, Static, Text, useApp, useStdout, useWindowSize} from 'ink';
-import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {
+	Box,
+	type DOMElement,
+	Text,
+	useApp,
+	useBoxMetrics,
+	useInput,
+	useStdout,
+	useWindowSize,
+} from 'ink';
+import {
+	memo,
+	type ReactNode,
+	useCallback,
+	useEffect,
+	useMemo,
+	useRef,
+	useState,
+} from 'react';
 import type {Agent, AgentEvent, RunResult} from '../agent.js';
 import {splitStable} from '../markdown.js';
 import type {Skill} from '../skills.js';
 import {hex, sym} from '../theme.js';
-import {Activity, COMMANDS, ItemView, type WelcomeInfo} from './components.js';
-import {Composer, type MenuItem} from './Composer.js';
 import {
+	Activity,
+	COMMANDS,
+	INDENTED,
+	ItemView,
+	PanelView,
+	type WelcomeInfo,
+} from './components.js';
+import {Composer, type MenuItem} from './Composer.js';
+import {Intro, introFits} from './Intro.js';
+import {
+	clock,
 	contextTiers,
 	headline,
 	type Item,
 	type ItemBody,
 	type Live,
 	newLive,
+	type Panel,
 	type Stats,
+	type Toast,
 	tokens,
 } from './model.js';
 import {SkillsBrowser} from './SkillsBrowser.js';
+import {MOUSE_OFF, MOUSE_ON, wheel} from './terminal.js';
 
 export type AppProps = {
 	agent: Agent;
@@ -30,41 +61,178 @@ export type AppProps = {
 	welcome: WelcomeInfo;
 	catalog: string;
 	explain: (error: unknown) => string;
+	/** Play the introduction first. */
+	intro?: boolean;
+	/** Filled with the transcript, so it can be printed when the session ends. */
+	session?: {items: Item[]};
 };
+
+const Row = memo(function Row({
+	item,
+	previous,
+	columns,
+	welcome,
+}: {
+	item: Item;
+	previous?: Item['kind'];
+	columns: number;
+	welcome: WelcomeInfo;
+}) {
+	const indent = INDENTED.has(item.kind) ? 2 : 0;
+	return (
+		<Box paddingLeft={1 + indent} paddingRight={1} flexShrink={0}>
+			<ItemView
+				item={item}
+				previous={previous}
+				columns={columns - 2 - indent}
+				welcome={welcome}
+			/>
+		</Box>
+	);
+});
+
+export function Transcript({
+	items,
+	columns,
+	welcome,
+}: {
+	items: Item[];
+	columns: number;
+	welcome: WelcomeInfo;
+}) {
+	return (
+		<Box flexDirection="column" flexShrink={0}>
+			{items.map((item, index) => (
+				<Row
+					key={item.id}
+					item={item}
+					previous={items[index - 1]?.kind}
+					columns={columns}
+					welcome={welcome}
+				/>
+			))}
+		</Box>
+	);
+}
+
+/**
+ * The space above the composer. Content starts at the top and, once it is
+ * longer than the space, the newest line sits at the bottom; `scroll` moves
+ * the view back that many lines.
+ */
+function Viewport({
+	scroll,
+	onMeasure,
+	children,
+}: {
+	scroll: number;
+	onMeasure: (content: number, view: number) => void;
+	children: ReactNode;
+}) {
+	const outer = useRef<DOMElement>(null);
+	const inner = useRef<DOMElement>(null);
+	const view = useBoxMetrics(outer);
+	const content = useBoxMetrics(inner);
+	useEffect(() => {
+		if (view.hasMeasured && content.hasMeasured)
+			onMeasure(content.height, view.height);
+	}, [content.height, view.height, view.hasMeasured, content.hasMeasured]);
+	return (
+		<Box
+			ref={outer}
+			flexGrow={1}
+			flexShrink={1}
+			minHeight={0}
+			flexDirection="column"
+			justifyContent="flex-end"
+			overflow="hidden"
+		>
+			<Box
+				ref={inner}
+				flexDirection="column"
+				flexShrink={0}
+				flexGrow={1}
+				marginBottom={-scroll}
+			>
+				{children}
+				<Box flexGrow={1} />
+			</Box>
+		</Box>
+	);
+}
 
 export function App(props: AppProps) {
 	const {agent, skills} = props;
 	const {exit} = useApp();
-	const {columns} = useWindowSize();
+	const {columns, rows: windowRows} = useWindowSize();
+	// One row short of the window: a frame that fills it exactly makes Ink
+	// clear and redraw the whole screen each time (always, on Windows), where
+	// a shorter one only rewrites the lines that changed.
+	const rows = Math.max(1, windowRows - 1);
 	const {stdout, write} = useStdout();
-	// After the window changes width the terminal has re-wrapped everything on
-	// screen its own way. Once the resizing stops, clear it and print the
-	// transcript again at the new width, so nothing is left broken or doubled.
-	const [epoch, setEpoch] = useState(0);
+	const [intro, setIntro] = useState(
+		Boolean(props.intro) && introFits(columns, rows),
+	);
+	// Lines scrolled back from the newest, and the sizes that bound it.
+	const [scroll, setScroll] = useState(0);
+	const size = useRef({content: 0, view: 0});
+	const maxScroll = () =>
+		Math.max(0, size.current.content - size.current.view);
+	const scrollBy = (lines: number) =>
+		setScroll(n => Math.max(0, Math.min(maxScroll(), n + lines)));
+	const measured = useCallback((content: number, view: number) => {
+		const grew = content - size.current.content;
+		size.current = {content, view};
+		// Reading back up the transcript: new lines arrive below without moving the view.
+		setScroll(n =>
+			Math.max(0, Math.min(Math.max(0, content - view), n && n + grew)),
+		);
+	}, []);
+	// The wheel scrolls the transcript, not the terminal.
 	useEffect(() => {
 		if (!stdout.isTTY) return;
-		let width = stdout.columns;
+		write(MOUSE_ON);
+		return () => write(MOUSE_OFF);
+	}, []);
+	// A resize can leave pieces of the old frame on screen. Once it settles
+	// and the new layout is drawn, clear the screen: Ink's write() then draws
+	// the whole frame again.
+	const [repaint, setRepaint] = useState(0);
+	useEffect(() => {
+		if (!stdout.isTTY) return;
 		let timer: NodeJS.Timeout | undefined;
 		const onResize = () => {
 			clearTimeout(timer);
-			timer = setTimeout(() => {
-				if (stdout.columns === width) return;
-				width = stdout.columns;
-				write('\x1b[2J\x1b[3J\x1b[H');
-				setEpoch(n => n + 1);
-			}, 150);
+			timer = setTimeout(() => setRepaint(n => n + 1), 120);
 		};
 		stdout.on('resize', onResize);
 		return () => {
 			clearTimeout(timer);
 			stdout.off('resize', onResize);
 		};
-	}, [stdout, write]);
+	}, []);
+	useEffect(() => {
+		if (!repaint) return;
+		const timer = setTimeout(() => write('\x1b[2J\x1b[H'), 40);
+		return () => clearTimeout(timer);
+	}, [repaint]);
+	useInput(
+		(input, key) => {
+			const page = Math.max(1, size.current.view - 2);
+			const turn = wheel(input);
+			if (turn) scrollBy(-3 * turn);
+			else if (key.pageUp) scrollBy(page);
+			else if (key.pageDown) scrollBy(-page);
+		},
+		{isActive: !intro},
+	);
 	const ids = useRef(1);
 	const [items, setItems] = useState<Item[]>([{id: 0, kind: 'welcome'}]);
 	const [running, setRunning] = useState(false);
 	const [queue, setQueue] = useState<string[]>([]);
 	const [browsing, setBrowsing] = useState(false);
+	const [panel, setPanel] = useState<Panel>();
+	const [toast, setToast] = useState<Toast>();
 	const [active, setActive] = useState<string[]>(agent.activeSkills);
 	const [draft, setDraft] = useState<{text: string; id: number}>();
 	const [quitting, setQuitting] = useState(false);
@@ -157,7 +325,7 @@ export function App(props: AppProps) {
 		[],
 	);
 
-	const finish = (result: RunResult) => {
+	const finish = (result: RunResult, before: string[]) => {
 		const now = live.current;
 		if (now.phase === 'thinking') {
 			push({
@@ -181,7 +349,8 @@ export function App(props: AppProps) {
 		stats.output += result.usage.output;
 		push({
 			kind: 'summary',
-			loaded: agent.activeSkills,
+			loaded: agent.activeSkills.filter(name => !before.includes(name)),
+			kept: before,
 			waiting: skills.length - agent.activeSkills.length,
 			toolCalls: result.toolCalls,
 			tokens: result.usage.input + result.usage.output,
@@ -195,7 +364,11 @@ export function App(props: AppProps) {
 		live.current = newLive();
 		setRunning(true);
 		try {
-			finish(await agent.run(prompt, {skill, signal: abort.signal}));
+			const before = [...agent.activeSkills];
+			finish(
+				await agent.run(prompt, {skill, signal: abort.signal}),
+				before,
+			);
 		} catch (error) {
 			const now = live.current;
 			if (now.text.trim()) push({kind: 'markdown', text: now.text});
@@ -214,11 +387,14 @@ export function App(props: AppProps) {
 		}
 	};
 
+	const notify = (tone: Toast['tone'], text: string) =>
+		setToast({tone, text, id: Date.now()});
+
 	const dispatch = async (text: string) => {
 		const input = text.trim();
 		const command = input.split(/\s+/, 1)[0]!;
 		if (!input.startsWith('/')) {
-			push({kind: 'user', text});
+			push({kind: 'user', text, time: clock()}, {kind: 'claude'});
 			return run(text);
 		}
 		switch (command) {
@@ -226,52 +402,61 @@ export function App(props: AppProps) {
 			case '/quit':
 				return quit();
 			case '/clear':
+				// A fresh screen for a fresh conversation, like other terminal agents.
 				agent.reset();
 				setActive([]);
 				setContextTokens(0);
-				return push({kind: 'divider', text: 'new conversation'});
+				setScroll(0);
+				setItems([{id: ids.current++, kind: 'welcome'}]);
+				return notify(
+					'info',
+					'New conversation. Claude only has the skill catalog again.',
+				);
 			case '/help':
-				return push({kind: 'user', text: input}, {kind: 'help'});
+				return setPanel({kind: 'help'});
+			case '/intro':
+				if (introFits(columns, rows)) return setIntro(true);
+				return notify(
+					'error',
+					'The intro needs a bigger window. Make it larger and try again.',
+				);
 			case '/skills':
 				return setBrowsing(true);
-			case '/context': {
-				const tiers = await contextTiers({
-					system: agent.systemText,
-					catalog: props.catalog,
-					skills,
-					active: agent.activeSkills,
-					resources: agent.openedResources,
+			case '/context':
+				return setPanel({
+					kind: 'context',
+					tiers: await contextTiers({
+						system: agent.systemText,
+						catalog: props.catalog,
+						skills,
+						active: agent.activeSkills,
+						resources: agent.openedResources,
+					}),
+					conversation: agent.contextTokens,
 				});
-				return push(
-					{kind: 'user', text: input},
-					{
-						kind: 'context',
-						tiers,
-						total: tiers.reduce((n, t) => n + t.tokens, 0),
-						conversation: agent.contextTokens,
-					},
-				);
-			}
 		}
 		const skill = skills.find(s => command === `/${s.name}`);
-		if (!skill) {
-			return push({
-				kind: 'notice',
-				tone: 'error',
-				text: `Unknown command ${command}. Type / to see the commands and skills.`,
-			});
-		}
-		push({kind: 'user', text});
+		if (!skill)
+			return notify(
+				'error',
+				`Unknown command ${command}. Type / to see the commands and skills.`,
+			);
+		push({kind: 'user', text, time: clock()}, {kind: 'claude'});
 		return run(input.slice(command.length).trim(), skill);
 	};
 
 	const submit = (text: string) => {
+		setScroll(0);
 		if (history[0] !== text) history.unshift(text);
 		if (running) setQueue(q => [...q, text]);
 		else void dispatch(text);
 	};
 
 	// Queued messages go out one at a time, as each run finishes.
+	useEffect(() => {
+		if (props.session) props.session.items = items;
+	}, [items]);
+
 	useEffect(() => {
 		if (running || !queue.length || quitting) return;
 		const [next, ...rest] = queue;
@@ -312,6 +497,7 @@ export function App(props: AppProps) {
 		[skills, active],
 	);
 
+	const dot = <Text color={hex.faint}>{'  ·  '}</Text>;
 	const status = (
 		<Text wrap="truncate-start">
 			{skills.map(skill => (
@@ -322,46 +508,88 @@ export function App(props: AppProps) {
 					{active.includes(skill.name) ? sym.on : sym.off}
 				</Text>
 			))}
-			<Text color={hex.faint}>
-				{skills.length ? '  ' : ''}
-				{active.length ? (
-					<Text color={hex.mint}>{active.join(', ')}</Text>
-				) : null}
-				{[
-					active.length ? ' ' : '',
-					columns >= 72 ? props.welcome.model : '',
-					columns >= 96 ? (props.welcome.branch ?? '') : '',
-					contextTokens ? `${tokens(contextTokens)} ctx` : '',
-				]
-					.filter(Boolean)
-					.join('  ·  ')}
-			</Text>
+			{active.length ? (
+				<Text color={hex.mint} bold>
+					{'  '}
+					{active.join(', ')}
+				</Text>
+			) : null}
+			{columns >= 72 ? (
+				<>
+					{skills.length || active.length ? dot : null}
+					<Text color={hex.accent}>{props.welcome.model}</Text>
+				</>
+			) : null}
+			{columns >= 96 && props.welcome.branch ? (
+				<>
+					{dot}
+					<Text color={hex.orange}>{props.welcome.branch}</Text>
+				</>
+			) : null}
+			{contextTokens ? (
+				<>
+					{dot}
+					<Text color={hex.code}>{tokens(contextTokens)}</Text>
+					<Text color={hex.faint}> ctx</Text>
+				</>
+			) : null}
 		</Text>
 	);
 
+	if (intro)
+		return (
+			<Intro
+				columns={columns}
+				rows={rows}
+				skills={skills.map(skill => skill.name)}
+				onDone={() => setIntro(false)}
+			/>
+		);
+
+	const offset = Math.min(scroll, maxScroll());
 	return (
-		<>
-			<Static key={epoch} items={items}>
-				{item => (
-					<Box key={item.id} paddingX={1}>
-						<ItemView
-							item={item}
-							columns={columns - 2}
-							welcome={props.welcome}
-						/>
-					</Box>
-				)}
-			</Static>
-			{!quitting && (
-				<Box flexDirection="column" paddingX={1}>
-					{running && (
+		<Box flexDirection="column" width={columns} height={rows}>
+			<Viewport scroll={offset} onMeasure={measured}>
+				<Transcript
+					items={items}
+					columns={columns}
+					welcome={props.welcome}
+				/>
+				{running && !quitting && (
+					<Box paddingLeft={3} paddingRight={1} flexShrink={0}>
 						<Activity
 							live={live.current}
 							queue={queue}
-							columns={columns - 2}
+							columns={columns - 4}
 						/>
+					</Box>
+				)}
+			</Viewport>
+			{!quitting && (
+				<Box flexDirection="column" paddingX={1} flexShrink={0}>
+					{offset > 0 && (
+						<Box justifyContent="center">
+							<Text backgroundColor={hex.panel} color={hex.white}>
+								{' '}
+								<Text color={hex.accent} bold>
+									{sym.down}
+								</Text>{' '}
+								{offset} more {offset === 1 ? 'line' : 'lines'}{' '}
+								below
+								<Text color={hex.muted}>
+									{' '}
+									· PgDn or the wheel{' '}
+								</Text>
+							</Text>
+						</Box>
 					)}
-					{browsing ? (
+					{panel ? (
+						<PanelView
+							panel={panel}
+							columns={columns - 2}
+							onClose={() => setPanel(undefined)}
+						/>
+					) : browsing ? (
 						<SkillsBrowser
 							skills={skills}
 							active={active}
@@ -373,8 +601,7 @@ export function App(props: AppProps) {
 								setDraft({text: `/${name} `, id: Date.now()});
 							}}
 						/>
-					) : null}
-					{!browsing && (
+					) : (
 						<Composer
 							items={menuItems}
 							root={props.root}
@@ -382,8 +609,9 @@ export function App(props: AppProps) {
 							history={history}
 							status={status}
 							columns={columns - 2}
-							isActive={!browsing}
+							isActive
 							draft={draft}
+							toast={toast}
 							onSubmit={submit}
 							onInterrupt={() => controller.current?.abort()}
 							onExit={quit}
@@ -391,6 +619,6 @@ export function App(props: AppProps) {
 					)}
 				</Box>
 			)}
-		</>
+		</Box>
 	);
 }

@@ -1,9 +1,10 @@
-// The pieces of the transcript: the welcome screen, messages, tool calls,
-// panels and the live status line, drawn with Ink.
+// The pieces of the transcript, drawn with Ink: the welcome screen, each turn
+// (your prompt in a highlighted block, then Claude's thinking, tool calls,
+// answer and a closing line), the panels Esc closes, and the live status.
 
 import cfonts from 'cfonts';
 import chalk from 'chalk';
-import {Box, Text, useAnimation} from 'ink';
+import {Box, Text, useAnimation, useInput} from 'ink';
 import Gradient from 'ink-gradient';
 import Spinner from 'ink-spinner';
 import type {ReactNode} from 'react';
@@ -19,6 +20,7 @@ import {
 	headline,
 	type Item,
 	type Live,
+	type Panel,
 	type Stats,
 	tokens,
 } from './model.js';
@@ -48,16 +50,40 @@ function logoText(font: 'block' | 'tiny'): string {
 	return text;
 }
 
-function Logo({columns}: {columns: number}) {
+export function Logo({
+	columns,
+	colors = LOGO_COLORS,
+}: {
+	columns: number;
+	colors?: string[];
+}) {
 	const font = columns >= 92 ? 'block' : columns >= 44 ? 'tiny' : undefined;
 	const text = unicode && font ? logoText(font) : '';
 	return text ? (
-		<Gradient colors={LOGO_COLORS}>
+		<Gradient colors={colors}>
 			<Text>{text}</Text>
 		</Gradient>
 	) : (
-		<Text bold color={hex.accent}>
+		<Text bold color={colors[0]}>
 			mini-agent
+		</Text>
+	);
+}
+
+/** A short label on a coloured background: the quickest thing for the eye to find. */
+export function Chip({
+	children,
+	bg,
+	fg = hex.deep,
+}: {
+	children: ReactNode;
+	bg: string;
+	fg?: string;
+}) {
+	return (
+		<Text backgroundColor={bg} color={fg} bold>
+			{' '}
+			{children}{' '}
 		</Text>
 	);
 }
@@ -66,7 +92,10 @@ function Tip({n, children}: {n: number; children: ReactNode}) {
 	return (
 		<Box>
 			<Box width={4} flexShrink={0}>
-				<Text color={hex.faint}> {n}.</Text>
+				<Text color={hex.accent} bold>
+					{' '}
+					{n}.
+				</Text>
 			</Box>
 			<Box flexGrow={1} flexShrink={1}>
 				<Text>{children}</Text>
@@ -96,20 +125,31 @@ export function Welcome({info, columns}: {info: WelcomeInfo; columns: number}) {
 			<Logo columns={columns} />
 			<Box
 				borderStyle="round"
-				borderColor={hex.faint}
+				borderTopColor={hex.accent}
+				borderLeftColor={hex.accent}
+				borderRightColor={hex.pink}
+				borderBottomColor={hex.pink}
 				paddingX={1}
 				flexDirection="column"
 				width={width}
 				marginTop={1}
 			>
 				<Text>
-					<Text color={hex.accent}>{sym.thought} </Text>
+					<Text color={hex.orange}>{sym.thought} </Text>
 					<Text bold>Welcome to mini-agent</Text>
-					<Text color={hex.faint}> v{info.version}</Text>
+					<Text color={hex.muted}> v{info.version}</Text>
 				</Text>
-				<Text color={hex.muted}>
+				<Text>
 					{'  '}
-					{meta.join('  ·  ')}
+					<Text color={hex.accent}>{meta[0]}</Text>
+					<Text color={hex.faint}>{'  ·  '}</Text>
+					<Text color={hex.mint}>{meta[1]}</Text>
+					{meta[2] ? (
+						<>
+							<Text color={hex.faint}>{'  ·  '}</Text>
+							<Text color={hex.orange}>{meta[2]}</Text>
+						</>
+					) : null}
 				</Text>
 				<Text color={hex.faint} wrap="truncate-start">
 					{'  '}
@@ -124,7 +164,7 @@ export function Welcome({info, columns}: {info: WelcomeInfo; columns: number}) {
 					>
 						{info.skills.map(skill => (
 							<Text key={skill.name} color={hex.muted}>
-								<Text color={hex.faint}>{sym.off}</Text>{' '}
+								<Text color={hex.accent}>{sym.off}</Text>{' '}
 								{skill.name}
 							</Text>
 						))}
@@ -137,7 +177,9 @@ export function Welcome({info, columns}: {info: WelcomeInfo; columns: number}) {
 				paddingLeft={1}
 				width={width}
 			>
-				<Text color={hex.muted}>Tips for getting started</Text>
+				<Text color={hex.yellow} bold>
+					Tips for getting started
+				</Text>
 				<Tip n={1}>
 					Ask anything about this project. Claude picks the skill that
 					fits.
@@ -169,34 +211,30 @@ export function Welcome({info, columns}: {info: WelcomeInfo; columns: number}) {
 	);
 }
 
-const TOOL_LABELS: Record<ToolEvent['kind'], string> = {
-	skill: 'Skill',
-	resource: 'Resource',
-	read: 'Read',
-	list: 'List',
-	git: 'Git',
-	error: 'Error',
+/** Each kind of tool call gets its own badge colour, so a run reads at a glance. */
+const TOOLS: Record<string, {label: string; bg: string; fg?: string}> = {
+	skill: {label: 'SKILL', bg: hex.pink, fg: hex.white},
+	resource: {label: 'RESOURCE', bg: hex.orange},
+	read: {label: 'READ', bg: hex.code},
+	list: {label: 'LIST', bg: hex.mint},
+	search: {label: 'SEARCH', bg: hex.muted},
+	git: {label: 'GIT', bg: hex.yellow},
+	error: {label: 'ERROR', bg: hex.red, fg: hex.white},
 };
 
 function ToolLine({event}: {event: ToolEvent}) {
 	const failed = Boolean(event.error) || event.kind === 'error';
-	const glyph =
-		event.kind === 'skill'
-			? sym.skill
-			: event.kind === 'resource'
-				? sym.resource
-				: sym.tool;
-	const color = failed
-		? hex.red
-		: event.kind === 'skill'
-			? hex.mint
-			: event.kind === 'resource'
-				? hex.yellow
-				: hex.code;
-	const label =
+	const kind =
 		event.kind === 'git' && !event.target.startsWith('git')
-			? 'Search'
-			: TOOL_LABELS[event.kind];
+			? 'search'
+			: event.kind;
+	const style = TOOLS[kind] ?? TOOLS.read!;
+	const target =
+		event.kind === 'skill'
+			? hex.pink
+			: event.kind === 'resource'
+				? hex.orange
+				: hex.white;
 	const result = failed
 		? event.error
 		: event.kind === 'skill'
@@ -205,23 +243,35 @@ function ToolLine({event}: {event: ToolEvent}) {
 	return (
 		<Box flexDirection="column">
 			<Text wrap="truncate-end">
-				<Text color={color}>{glyph} </Text>
-				<Text
-					bold
-					color={event.kind === 'skill' ? hex.mint : undefined}
+				<Chip
+					bg={failed ? hex.red : style.bg}
+					fg={failed ? hex.white : style.fg}
 				>
-					{label}
-				</Text>
-				<Text color={event.kind === 'skill' ? hex.mint : hex.muted}>
-					{' '}
+					{style.label.padEnd(8)}
+				</Chip>{' '}
+				<Text
+					color={failed ? hex.red : target}
+					bold={event.kind === 'skill'}
+				>
 					{event.target}
 				</Text>
 			</Text>
 			{result && (
-				<Text color={failed ? hex.red : hex.faint} wrap="truncate-end">
-					{'  '}
-					{sym.result}
-					{'  '}
+				<Text
+					color={
+						failed
+							? hex.red
+							: event.kind === 'skill'
+								? hex.mint
+								: hex.muted
+					}
+					wrap="truncate-end"
+				>
+					<Text color={hex.faint}>
+						{'   '}
+						{sym.result}
+						{'  '}
+					</Text>
 					{result}
 				</Text>
 			)}
@@ -229,12 +279,140 @@ function ToolLine({event}: {event: ToolEvent}) {
 	);
 }
 
+const BAR = {
+	topLeft: '',
+	top: '',
+	topRight: '',
+	right: '',
+	bottomRight: '',
+	bottom: '',
+	bottomLeft: '',
+	left: sym.bar,
+};
+
+/** Your prompt: a tinted block with a bright gutter, so every turn is easy to find. */
+function UserBlock({
+	text,
+	time,
+	columns,
+}: {
+	text: string;
+	time: string;
+	columns: number;
+}) {
+	return (
+		<Box
+			marginTop={1}
+			width={columns}
+			borderStyle={BAR}
+			borderTop={false}
+			borderRight={false}
+			borderBottom={false}
+			borderLeftColor={hex.yellow}
+		>
+			<Box
+				flexDirection="column"
+				flexGrow={1}
+				backgroundColor={hex.userBg}
+				paddingX={1}
+			>
+				<Box justifyContent="space-between">
+					<Text color={hex.yellow} bold>
+						You
+					</Text>
+					<Text color={hex.muted}>{time}</Text>
+				</Box>
+				<Text color={hex.white} bold>
+					{highlightPrompt(text)}
+				</Text>
+			</Box>
+		</Box>
+	);
+}
+
+/** A /skill command in pink and @files in cyan, as they looked while typing. */
+function highlightPrompt(text: string): string {
+	return text
+		.replace(/^\/\S+/, command => chalk.hex(hex.pink).bold(command))
+		.replace(
+			/(^|\s)(@[^\s]+)/g,
+			(_, space: string, file: string) =>
+				space + chalk.hex(hex.code)(file),
+		);
+}
+
+/** The line that closes a turn: what loaded, what it cost, then a rule to the edge. */
+function Summary({
+	item,
+	columns,
+}: {
+	item: Extract<Item, {kind: 'summary'}>;
+	columns: number;
+}) {
+	const loaded = item.loaded.length > 0;
+	const label = loaded
+		? `${sym.tick} ${item.loaded.join(', ')} loaded`
+		: 'no skill loaded';
+	const parts: string[] = [];
+	if (item.kept?.length)
+		parts.push(`${item.kept.join(', ')} still in context`);
+	if (item.waiting)
+		parts.push(
+			`${item.waiting} ${item.waiting === 1 ? 'skill' : 'skills'} on disk`,
+		);
+	if (item.toolCalls)
+		parts.push(
+			`${item.toolCalls} tool ${item.toolCalls === 1 ? 'call' : 'calls'}`,
+		);
+	parts.push(`${tokens(item.tokens)} tokens`, `${item.seconds.toFixed(1)}s`);
+	// Each piece wraps whole in a narrow window; the rule only shows when all fits on one line.
+	const used =
+		label.length +
+		2 +
+		parts.reduce((n, part, i) => n + 2 + part.length + (i ? 2 : 0), 0);
+	const room = columns - used - 3;
+	return (
+		<Box marginTop={1} flexWrap="wrap" columnGap={2}>
+			<Text>
+				<Chip
+					bg={loaded ? hex.mint : hex.panel}
+					fg={loaded ? hex.deep : hex.muted}
+				>
+					{label}
+				</Chip>
+			</Text>
+			{parts.map((part, i) => (
+				<Text key={i} color={hex.muted}>
+					{i ? <Text color={hex.faint}>· </Text> : null}
+					{part}
+				</Text>
+			))}
+			{room >= 3 ? (
+				<Text color={hex.faint}>{sym.box.h.repeat(room)}</Text>
+			) : null}
+		</Box>
+	);
+}
+
+/** Claude's side of a turn is indented under its header; your prompt and the header are not. */
+export const INDENTED = new Set<Item['kind']>([
+	'thought',
+	'tool',
+	'markdown',
+	'summary',
+	'notice',
+	'interrupted',
+]);
+
 export function ItemView({
 	item,
+	previous,
 	columns,
 	welcome,
 }: {
 	item: Item;
+	/** The kind of the item above, so tool calls in a row sit together. */
+	previous?: Item['kind'];
 	columns: number;
 	welcome: WelcomeInfo;
 }): ReactNode {
@@ -243,13 +421,18 @@ export function ItemView({
 			return <Welcome info={welcome} columns={columns} />;
 		case 'user':
 			return (
-				<Box marginTop={1} backgroundColor={hex.panel} width={columns}>
+				<UserBlock
+					text={item.text}
+					time={item.time}
+					columns={columns}
+				/>
+			);
+		case 'claude':
+			return (
+				<Box marginTop={1}>
 					<Text color={hex.accent} bold>
-						{` ${sym.pointer} `}
+						{sym.thought} Claude
 					</Text>
-					<Box flexGrow={1} paddingRight={1}>
-						<Text color={hex.white}>{item.text}</Text>
-					</Box>
 				</Box>
 			);
 		case 'markdown':
@@ -260,9 +443,9 @@ export function ItemView({
 			);
 		case 'thought':
 			return (
-				<Box marginTop={1}>
+				<Box marginTop={previous === 'claude' ? 0 : 1}>
 					<Text color={hex.muted} italic wrap="truncate-end">
-						<Text color={hex.accent}>{sym.thought}</Text>{' '}
+						<Text color={hex.orange}>{sym.thought}</Text>{' '}
 						{item.headline || 'Thought'}
 						<Text color={hex.faint}>
 							{' '}
@@ -273,97 +456,60 @@ export function ItemView({
 			);
 		case 'tool':
 			return (
-				<Box marginTop={1}>
+				<Box
+					marginTop={
+						previous === 'tool' || previous === 'claude' ? 0 : 1
+					}
+				>
 					<ToolLine event={item.event} />
 				</Box>
 			);
-		case 'summary': {
-			const parts = [
-				item.loaded.length
-					? chalk.hex(hex.mint)(`${item.loaded.join(', ')} loaded`)
-					: 'no skill loaded',
-			];
-			if (item.waiting)
-				parts.push(
-					`${item.waiting} ${item.waiting === 1 ? 'skill' : 'skills'} on disk`,
-				);
-			if (item.toolCalls)
-				parts.push(
-					`${item.toolCalls} tool ${item.toolCalls === 1 ? 'call' : 'calls'}`,
-				);
-			parts.push(
-				`${tokens(item.tokens)} tokens`,
-				`${item.seconds.toFixed(1)}s`,
-			);
-			// The parts wrap as whole pieces in a narrow window.
-			return (
-				<Box marginTop={1}>
-					<Box width={2} flexShrink={0}>
-						<Text color={hex.mint}>{sym.tick}</Text>
-					</Box>
-					<Box flexWrap="wrap" columnGap={2}>
-						{parts.map((part, i) => (
-							<Text key={i} color={hex.faint}>
-								{i ? `·  ${part}` : part}
-							</Text>
-						))}
-					</Box>
-				</Box>
-			);
-		}
+		case 'summary':
+			return <Summary item={item} columns={columns} />;
 		case 'notice': {
-			const color =
+			const style =
 				item.tone === 'error'
-					? hex.red
+					? {
+							label: 'ERROR',
+							bg: hex.red,
+							fg: hex.white,
+							text: hex.pink,
+						}
 					: item.tone === 'warn'
-						? hex.yellow
-						: hex.muted;
-			const glyph =
-				item.tone === 'error'
-					? sym.cross
-					: item.tone === 'warn'
-						? '⚠'
-						: sym.on;
+						? {
+								label: 'NOTE',
+								bg: hex.yellow,
+								fg: hex.deep,
+								text: hex.yellow,
+							}
+						: {
+								label: 'INFO',
+								bg: hex.accent,
+								fg: hex.white,
+								text: hex.muted,
+							};
 			return (
 				<Box marginTop={1}>
-					<Text color={color}>
-						{glyph} {item.text}
+					<Text>
+						<Chip bg={style.bg} fg={style.fg}>
+							{style.label}
+						</Chip>{' '}
+						<Text color={style.text}>{item.text}</Text>
 					</Text>
 				</Box>
 			);
 		}
 		case 'interrupted':
 			return (
-				<Box>
-					<Text color={hex.yellow}>
-						{'  '}
-						{sym.result}
-						{'  '}Interrupted
-						<Text color={hex.faint}>
-							{' '}
-							· nothing was kept from that request
+				<Box marginTop={1}>
+					<Text>
+						<Chip bg={hex.yellow}>INTERRUPTED</Chip>
+						<Text color={hex.muted}>
+							{'  '}nothing was kept from that request
 						</Text>
 					</Text>
 				</Box>
 			);
-		case 'divider':
-			return (
-				<Box marginTop={1}>
-					<Text color={hex.faint}>
-						{(unicode ? '─' : '-').repeat(3)} {item.text}{' '}
-						{(unicode ? '─' : '-').repeat(
-							Math.max(
-								3,
-								Math.min(columns, 80) - item.text.length - 6,
-							),
-						)}
-					</Text>
-				</Box>
-			);
-		case 'help':
-			return <Help />;
-		case 'context':
-			return <ContextView item={item} columns={columns} />;
 		case 'goodbye':
 			return (
 				<Goodbye
@@ -382,6 +528,7 @@ export const COMMANDS = [
 		description: 'Show what Claude has in context, tier by tier',
 	},
 	{name: 'clear', description: 'Start a new conversation'},
+	{name: 'intro', description: 'Play the introduction again'},
 	{name: 'help', description: 'Show commands and keyboard shortcuts'},
 	{name: 'exit', description: 'Quit mini-agent'},
 ];
@@ -394,13 +541,67 @@ export const SHORTCUTS: [string, string][] = [
 	['\\ ⏎', 'new line (or Alt+⏎)'],
 	['Esc', 'interrupt · close'],
 	['Esc Esc', 'clear the input'],
+	['PgUp PgDn', 'scroll (or the mouse wheel)'],
+	['Shift+drag', 'select text'],
 	['Ctrl+C', 'clear · exit'],
 ];
 
+/** A panel above the composer. It is not part of the transcript: Esc, Enter or q closes it. */
+export function PanelView({
+	panel,
+	columns,
+	onClose,
+}: {
+	panel: Panel;
+	columns: number;
+	onClose: () => void;
+}) {
+	useInput((input, key) => {
+		if (
+			key.escape ||
+			key.return ||
+			input === 'q' ||
+			(key.ctrl && input === 'c')
+		)
+			onClose();
+	});
+	const width = Math.min(columns, 96);
+	const title = panel.kind === 'help' ? 'Help' : 'Context';
+	const color = panel.kind === 'help' ? hex.accent : hex.code;
+	return (
+		<Box
+			marginTop={1}
+			flexDirection="column"
+			borderStyle="round"
+			borderColor={color}
+			paddingX={2}
+			width={width}
+		>
+			<Box justifyContent="space-between" marginBottom={1}>
+				<Text>
+					<Chip bg={color} fg={hex.deep}>
+						{title.toUpperCase()}
+					</Chip>
+				</Text>
+				<Text color={hex.faint}>
+					<Text color={hex.muted}>esc</Text> to close
+				</Text>
+			</Box>
+			{panel.kind === 'help' ? (
+				<Help />
+			) : (
+				<ContextView panel={panel} columns={width - 6} />
+			)}
+		</Box>
+	);
+}
+
 function Help() {
 	return (
-		<Box flexDirection="column" marginTop={1} paddingLeft={1}>
-			<Text bold>Commands</Text>
+		<Box flexDirection="column">
+			<Text bold color={hex.yellow}>
+				Commands
+			</Text>
 			{COMMANDS.map(c => (
 				<Text key={c.name}>
 					{'  '}
@@ -413,7 +614,9 @@ function Help() {
 				…
 			</Text>
 			<Box marginTop={1}>
-				<Text bold>Keys</Text>
+				<Text bold color={hex.yellow}>
+					Keys
+				</Text>
 			</Box>
 			{SHORTCUTS.map(([key, text]) => (
 				<Text key={key}>
@@ -427,13 +630,13 @@ function Help() {
 }
 
 function ContextView({
-	item,
+	panel: item,
 	columns,
 }: {
-	item: Extract<Item, {kind: 'context'}>;
+	panel: Extract<Panel, {kind: 'context'}>;
 	columns: number;
 }) {
-	const bar = Math.max(20, Math.min(columns - 6, 64));
+	const bar = Math.max(20, Math.min(columns, 72));
 	const sum = item.tiers.reduce((n, tier) => n + tier.tokens, 0) || 1;
 	let used = 0;
 	const segments = item.tiers.map((tier, i) => {
@@ -447,13 +650,12 @@ function ContextView({
 		return {tier, cells};
 	});
 	const label = 15;
-	const text = Math.max(24, Math.min(columns - label - 14, 44));
+	const text = Math.max(24, Math.min(columns - label - 12, 44));
 	return (
-		<Box flexDirection="column" marginTop={1} paddingLeft={1}>
+		<Box flexDirection="column">
 			<Text>
-				<Text bold>Context</Text>
 				<Text color={hex.muted}>
-					{'  '}~{tokens(sum)} tokens of skills and rules
+					~{tokens(sum)} tokens of skills and rules
 					{item.conversation
 						? `  ·  ${tokens(item.conversation)} in the last request`
 						: ''}
@@ -563,7 +765,8 @@ export function Shimmer({text, time}: {text: string; time: number}) {
 	return <Text>{out}</Text>;
 }
 
-function mix(from: string, to: string, t: number): string {
+/** A colour `t` of the way from one hex colour to another. */
+export function mix(from: string, to: string, t: number): string {
 	const a = Number.parseInt(from.slice(1), 16);
 	const b = Number.parseInt(to.slice(1), 16);
 	const channel = (shift: number) =>

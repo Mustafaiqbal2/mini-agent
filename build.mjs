@@ -2,7 +2,11 @@
 // hundreds at startup. tsc still type-checks and emits the rest of dist/;
 // dist/cli.js stays a tiny entry that turns on Node's compile cache first.
 
+import {rmSync} from 'node:fs';
 import {build} from 'esbuild';
+
+// Chunk names carry a hash, so old ones would pile up between builds.
+rmSync('dist/chunks', {recursive: true, force: true});
 
 await build({
 	entryPoints: ['src/main.ts'],

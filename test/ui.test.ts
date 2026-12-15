@@ -39,14 +39,19 @@ describe('styleAnswer', () => {
 		await preloadMarkdown();
 		const lines = strip(styleAnswer(ANSWER)).split('\n');
 		expect(lines[0]).toBe('> Welcome to our agent!');
-		expect(lines).toContain('Start here');
-		// The bullet is • where the terminal shows Unicode, * elsewhere (Windows CI).
-		expect(lines).toContain(
-			`  ${sym.bullet} Run npm install, then npm test.`,
+		// Headings get a coloured bar, inline code a pill: check the words, not the spacing.
+		expect(lines.some(line => / Start here$/.test(line))).toBe(true);
+		const bullet = sym.bullet.replace('*', '\\*');
+		expect(lines).toEqual(
+			expect.arrayContaining([
+				expect.stringMatching(
+					new RegExp(
+						`^ +${bullet} Run +npm install +, then +npm test +\\.$`,
+					),
+				),
+				expect.stringMatching(new RegExp(`^ +${bullet} See the docs`)),
+			]),
 		);
-		expect(
-			lines.some(line => line.startsWith(`  ${sym.bullet} See the docs`)),
-		).toBe(true);
 		expect(lines.join('\n')).not.toMatch(/\*\*|`|##/);
 	});
 
