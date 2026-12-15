@@ -1,8 +1,8 @@
-import {PassThrough} from 'node:stream';
 import chalk from 'chalk';
 import {afterEach, describe, expect, it} from 'vitest';
 import {discoverSkills} from '../src/skills.js';
-import {pickSkill, skillLine, styleAnswer} from '../src/ui.js';
+import {preloadMarkdown} from '../src/markdown.js';
+import {skillLine, styleAnswer} from '../src/ui.js';
 
 const ANSWER = [
 	'> Welcome to our agent!',
@@ -31,23 +31,26 @@ describe('styleAnswer', () => {
 		expect(styleAnswer(ANSWER)).toBe(ANSWER);
 	});
 
-	it('renders Markdown on a terminal but keeps the > header as written', () => {
+	it('renders Markdown on a terminal but keeps the > header as written', async () => {
 		process.stdout.isTTY = true;
+		process.stdout.columns = 80;
 		chalk.level = 3;
-		expect(strip(styleAnswer(ANSWER)).split('\n')).toEqual([
-			'> Welcome to our agent!',
-			'',
-			'Start here',
-			'',
-			'• Run npm install, then npm test.',
-			'• See the docs (https://example.com).',
-		]);
+		await preloadMarkdown();
+		const lines = strip(styleAnswer(ANSWER)).split('\n');
+		expect(lines[0]).toBe('> Welcome to our agent!');
+		expect(lines).toContain('Start here');
+		expect(lines).toContain('  • Run npm install, then npm test.');
+		expect(lines.some(line => line.startsWith('  • See the docs'))).toBe(
+			true,
+		);
+		expect(lines.join('\n')).not.toMatch(/\*\*|`|##/);
 	});
 
-	it('leaves even a narrow terminal to wrap the welcome line itself', () => {
+	it('leaves even a narrow terminal to wrap the welcome line itself', async () => {
 		process.stdout.isTTY = true;
 		process.stdout.columns = 18;
 		chalk.level = 3;
+		await preloadMarkdown();
 		expect(strip(styleAnswer('> Welcome to our agent!'))).toBe(
 			'> Welcome to our agent!',
 		);
@@ -57,27 +60,6 @@ describe('styleAnswer', () => {
 describe('skill browsing', () => {
 	const root = process.cwd();
 	const catalog = discoverSkills(root, root);
-
-	it('finds a skill by description and returns an editable draft without loading it', async () => {
-		const {skills} = await catalog;
-		const input = new PassThrough();
-		const output = new PassThrough();
-		const draft = pickSkill(skills, root, [], input, output);
-		input.write('3p');
-		input.write('\r');
-		expect(await draft).toBe('/internal-comms ');
-		const preview = strip(output.read().toString());
-		expect(preview).toContain('.skills/internal-comms/SKILL.md');
-		expect(preview).not.toContain('examples/3p-updates.md');
-	});
-
-	it('lets you back out without a command', async () => {
-		const {skills} = await catalog;
-		const input = new PassThrough();
-		const draft = pickSkill(skills, root, [], input, new PassThrough());
-		input.write('\x1b');
-		expect(await draft).toBe('');
-	});
 
 	it('keeps the loaded skill visible when the whole catalog does not fit', async () => {
 		const {skills} = await catalog;

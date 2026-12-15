@@ -27,7 +27,8 @@ export type RunResult = {
 };
 
 export type AgentOptions = {
-	client: Anthropic;
+	/** A promise is fine: the interactive app starts before the SDK has loaded. */
+	client: Anthropic | Promise<Anthropic>;
 	root: string;
 	skills: Skill[];
 	model: string;
@@ -36,6 +37,7 @@ export type AgentOptions = {
 
 export class Agent {
 	private messages: Anthropic.MessageParam[] = [];
+	private lastInput = 0;
 	private readonly system: Anthropic.TextBlockParam[];
 	private readonly toolbox: Toolbox;
 
@@ -70,9 +72,15 @@ export class Agent {
 		return this.system[0]!.text;
 	}
 
+	/** Input tokens of the latest request: how much of the context window the conversation uses. */
+	get contextTokens(): number {
+		return this.lastInput;
+	}
+
 	/** Starts a new conversation. */
 	reset(): void {
 		this.messages = [];
+		this.lastInput = 0;
 		this.toolbox.reset();
 	}
 
@@ -112,10 +120,11 @@ export class Agent {
 
 		for (let turn = 0; turn < MAX_TURNS; turn++) {
 			const message = await this.stream(signal);
-			usage.input +=
+			this.lastInput =
 				message.usage.input_tokens +
 				(message.usage.cache_read_input_tokens ?? 0) +
 				(message.usage.cache_creation_input_tokens ?? 0);
+			usage.input += this.lastInput;
 			usage.output += message.usage.output_tokens;
 
 			// The reply goes back exactly as it came, thinking blocks included.
@@ -158,9 +167,10 @@ export class Agent {
 	}
 
 	/** One request, streamed so the UI can show Claude thinking and writing as it happens. */
-	private stream(signal?: AbortSignal): Promise<Anthropic.Message> {
+	private async stream(signal?: AbortSignal): Promise<Anthropic.Message> {
 		this.options.onEvent({type: 'request'});
-		const stream = this.options.client.messages.stream(
+		const client = await this.options.client;
+		const stream = client.messages.stream(
 			{
 				model: this.options.model,
 				// Thinking counts toward this too.

@@ -4,36 +4,27 @@
 import {stat} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import type {Readable, Writable} from 'node:stream';
-import {AutocompletePrompt} from '@clack/core';
-import chalk, {chalkStderr as err} from 'chalk';
+import chalk from 'chalk';
 import spinners from 'cli-spinners';
-import figures, {mainSymbols} from 'figures';
+import figures from 'figures';
 import {createLogUpdate} from 'log-update';
+import stringWidth from 'string-width';
 import wrapAnsi from 'wrap-ansi';
 import type {AgentEvent, RunResult, Usage} from './agent.js';
+import {preloadMarkdown, renderMarkdown} from './markdown.js';
 import {
 	shortPath,
 	skillResources,
 	type Skill,
 	type SkillSet,
 } from './skills.js';
+import {accent, code, err, hex, mint, sym, unicode, yellow} from './theme.js';
 
-if (process.env.NO_COLOR || process.env.TERM === 'dumb') {
-	chalk.level = err.level = 0;
-}
-
-// Shades of Purple, Ahmad Awais's theme: purple for the interface, green for
-// what is loaded, yellow for the line a skill requires, cyan for code.
-const ACCENT = '#B362FF';
-const YELLOW = '#FAD000';
-const CODE = '#9EFFFF';
-const accent = err.hex(ACCENT);
-const mint = err.hex('#A5FF90');
-const yellow = err.hex(YELLOW);
-const unicode = figures.tick === mainSymbols.tick;
+const ACCENT = hex.accent;
+const YELLOW = hex.yellow;
+const CODE = hex.code;
 const spinner = unicode ? spinners.dots : spinners.line;
-const tick = unicode ? '✓' : figures.tick;
+const tick = sym.tick;
 
 /** The dots track instructions actually delivered to Claude, including earlier turns. */
 export function skillLine(
@@ -116,7 +107,8 @@ export class RunView {
 	private render(): void {
 		if (!this.live) return;
 		const frame = spinner.frames[this.frame++ % spinner.frames.length];
-		const status = `  ${accent(frame)} ${this.state}  ${err.dim(this.elapsed())}`;
+		const stop = width() >= 60 ? err.dim('  ·  Ctrl+C to stop') : '';
+		const status = `  ${accent(frame)} ${accent.italic(this.state)}  ${err.dim(this.elapsed())}${stop}`;
 		const preview =
 			this.state === 'thinking'
 				? err.dim.italic(oneLine(headline(this.preview), width() - 7))
@@ -145,6 +137,7 @@ export class RunView {
 	async done(result: RunResult): Promise<void> {
 		this.stop();
 		if (this.live || this.steps.length) await write(process.stderr, '\n');
+		await preloadMarkdown();
 		await write(process.stdout, `${styleAnswer(result.answer)}\n`);
 		if (this.quiet) return;
 
@@ -290,71 +283,15 @@ function stepLine(event: Extract<AgentEvent, {type: 'tool'}>): string {
 	if (kind === 'resource')
 		return `    ${accent('└─ resource')}  ${fitPath(target, width() - 18)}${note}`;
 	const label = process.stderr.isTTY ? oneLine(target, width() - 12) : target;
-	return `  ${err.dim(figures.pointerSmall)} ${err.dim(kind.padEnd(5))} ${label}${note}`;
+	return `  ${code(figures.pointerSmall)} ${code(kind.padEnd(5))} ${label}${note}`;
 }
 
-/**
- * The answer as it should look in a terminal: Markdown rendered (bold, code,
- * headings, lists, links) and wrapped at word boundaries. Quote lines print
- * exactly as written, so `> Welcome to our agent!` keeps its `>`. When stdout is
- * not a terminal (a pipe or a file), the answer is the raw Markdown, byte for byte.
- */
+/** On a terminal the answer is Markdown, drawn the same way as in the app; piped, it stays exactly as Claude wrote it. */
 export function styleAnswer(text: string): string {
 	if (!chalk.level || !process.stdout.isTTY) return text;
-	const columns = Math.max(1, (process.stdout.columns || 80) - 1);
-	let inFence = false;
-	const lines: string[] = [];
-	for (const line of text.split('\n')) {
-		if (/^\s*```/.test(line)) {
-			inFence = !inFence;
-			continue;
-		}
-		if (inFence) {
-			lines.push(chalk.hex(CODE)(`  ${line}`));
-			continue;
-		}
-		if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) {
-			lines.push(chalk.dim('─'.repeat(Math.min(columns, 60))));
-			continue;
-		}
-		// Leave the exact wording and line breaks of quotes to the skill.
-		if (/^\s*>/.test(line)) {
-			lines.push(chalk.hex(YELLOW).bold(line));
-			continue;
-		}
-		const hang = /^\s*(?:[-*]|\d+\.)\s/.exec(line)?.[0].length ?? 0;
-		lines.push(
-			wrapAnsi(renderLine(line), Math.max(1, columns - hang), {
-				trim: !line.startsWith(' '),
-			})
-				.split('\n')
-				.join(`\n${' '.repeat(hang)}`),
-		);
-	}
-	return lines.join('\n');
-}
-
-function renderLine(line: string): string {
-	const quote = chalk.hex(ACCENT);
-	const heading = /^#{1,6}\s+(.*)$/.exec(line);
-	if (heading) return chalk.bold(inline(heading[1]!));
-	// The bullet is styled after the text, so its colour codes are never read as Markdown.
-	const item = /^(\s*)([-*]|\d+\.)(\s)/.exec(line);
-	if (!item) return inline(line);
-	const [prefix = '', indent = '', bullet = '', space = ''] = item;
-	const mark = quote(bullet.length === 1 ? '•' : bullet);
-	return `${indent}${mark}${space}${inline(line.slice(prefix.length))}`;
-}
-
-/** `code`, **bold** and [links](url), left to right, so nothing inside code is touched. */
-function inline(text: string): string {
-	return text.replace(
-		/`([^`]+)`|\*\*(.+?)\*\*|\[([^\]]+)\]\(([^)\s]+)\)/g,
-		(_, code?: string, bold?: string, label?: string, url?: string) => {
-			if (code !== undefined) return chalk.hex(CODE)(code);
-			if (bold !== undefined) return chalk.bold(inline(bold));
-			return `${chalk.underline(label)} ${chalk.dim(`(${url})`)}`;
-		},
+	return renderMarkdown(
+		text,
+		Math.max(20, (process.stdout.columns || 80) - 1),
 	);
 }
 
@@ -368,6 +305,15 @@ function plain(text: string): string {
 	return text.replace(/\*\*([^*]+)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1');
 }
 
+export function modelName(model: string): string {
+	return model.replace(
+		/^(?:anthropic\/)?claude-(sonnet|opus|haiku)-(\d+)[.-](\d+)$/,
+		(_, family: string, major: string, minor: string) =>
+			`Claude ${family[0]!.toUpperCase()}${family.slice(1)} ${major}.${minor}`,
+	);
+}
+
+/** The welcome panel. One-shot runs and narrow or plain terminals get two quiet lines. */
 export function banner(info: {
 	version: string;
 	model: string;
@@ -375,29 +321,40 @@ export function banner(info: {
 	root: string;
 	interactive: boolean;
 }): void {
-	const model = info.model.replace(
-		/^(?:anthropic\/)?claude-sonnet-(\d+)[.-](\d+)$/,
-		'Claude Sonnet $1.$2',
-	);
-	const name = `${accent.bold('mini-agent')}  ${err.dim('v' + info.version)}`;
+	const model = modelName(info.model);
+	const name = `${accent.bold('mini-agent')} ${err.dim('v' + info.version)}`;
 	const count = `${info.skills} ${info.skills === 1 ? 'skill' : 'skills'}`;
-	const dir = fitPath(tildify(info.root), width() - 28);
-	const logo = process.stderr.isTTY && unicode && width() >= 54;
-	const lines = logo
-		? [
-				`  ${accent('▄▀▀▄')}${yellow('▀▀▄')}  ${name}  ${err.dim('·')}  ${model}`,
-				`  ${accent('█  █')}${yellow('  █')}  ${err.dim(dir)}  ${err.dim('·')}  ${count}`,
-			]
-		: [`  ${name}  ${model}`, `  ${err.dim(dir)}  ·  ${count}`];
-	if (info.interactive) {
-		lines.push(
-			'',
-			'  Ask about this project or pick a skill.',
-			width() < 76
-				? accent('  /skills   /context   /clear   /exit')
-				: `  ${accent('/skills')} browse   ${accent('/context')} what Claude sees   ${accent('/clear')} reset   ${accent('/exit')} quit`,
+	const columns = width();
+	const panel =
+		info.interactive && process.stderr.isTTY && unicode && columns >= 50;
+	if (!panel) {
+		const dir = fitPath(tildify(info.root), columns - 28);
+		process.stderr.write(
+			`\n  ${name}  ${model}\n  ${err.dim(dir)}  ${err.dim('·')}  ${count}\n\n`,
 		);
+		return;
 	}
+	const inner = Math.min(columns - 5, 78);
+	const dir = fitPath(tildify(info.root), inner - 11);
+	const rows = [
+		`${accent('▄▀▀▄')}${yellow('▀▀▄')}  ${name}`,
+		`${accent('█  █')}${yellow('  █')}  ${model} ${err.dim('·')} ${mint(count)}`,
+		`         ${err.dim(dir)}`,
+	];
+	const used = Math.max(...rows.map(row => stringWidth(row)));
+	const size = Math.min(inner, used + 2);
+	const {box} = sym;
+	const border = accent;
+	const lines = [
+		border(box.tl + box.h.repeat(size + 2) + box.tr),
+		...rows.map(
+			row =>
+				`${border(box.v)} ${row}${' '.repeat(Math.max(0, size - stringWidth(row)))} ${border(box.v)}`,
+		),
+		border(box.bl + box.h.repeat(size + 2) + box.br),
+		'',
+		`  ${err.dim('Type')} ${accent.bold('/')} ${err.dim('for commands and skills, or just ask about this project.')}`,
+	];
 	process.stderr.write(`\n${lines.join('\n')}\n\n`);
 }
 
@@ -461,66 +418,44 @@ export function printSkills(
 }
 
 export function prompt(): string {
-	return `${accent(figures.pointer)} `;
+	return `${accent.bold(sym.pointer)} `;
 }
 
-/** Browse only the catalog. Picking a name drafts a command for the user to edit. */
-export async function pickSkill(
+/** /help: the commands, the skills and the keys, in one screen. */
+export function printHelp(
+	commands: {name: string; description: string}[],
 	skills: Skill[],
-	root: string,
-	active: string[],
-	input: Readable = process.stdin,
-	output: Writable = process.stderr,
-): Promise<string> {
-	const picker = new AutocompletePrompt({
-		input,
-		output,
-		options: skills.map(skill => ({value: skill.name, skill})),
-		filter: (search, {skill}) =>
-			`${skill.name} ${skill.description}`
-				.toLowerCase()
-				.includes(search.toLowerCase()),
-		render() {
-			if (this.state === 'submit' || this.state === 'cancel') return '';
-			const options = this.filteredOptions;
-			const index = options.findIndex(o => o.value === this.focusedValue);
-			const start = Math.max(0, index - 4);
-			const selected = options[index]?.skill;
-			const lines = [
-				`  ${accent.bold('Skills')}  ${this.userInputWithCursor}  ${err.dim(`${options.length}/${skills.length}`)}`,
-				'',
-			];
-			for (const {skill} of options.slice(start, start + 6)) {
-				const focus = selected === skill;
-				const label = focus
-					? accent.bold(`${figures.pointer} /${skill.name}`)
-					: `  /${skill.name}`;
-				const loaded = active.includes(skill.name)
-					? err.green('  loaded')
-					: '';
-				lines.push(`  ${label}  ${err.dim(skill.scope)}${loaded}`);
-			}
-			if (selected) {
-				const {description, location} = skillPreview(
-					selected,
-					root,
-					width(),
-				);
-				lines.push('', description, err.dim(location));
-			} else lines.push('    No matching skills');
-			lines.push(
-				'',
-				err.dim(
-					width() < 54
-						? '  ↑↓ move   Enter insert   Esc back'
-						: '  Type to filter   ↑↓ move   Enter insert   Esc back',
-				),
-			);
-			return lines.join('\n');
-		},
-	});
-	const name = await picker.prompt();
-	return typeof name === 'string' ? `/${name} ` : '';
+): void {
+	const name = chalk.hex(ACCENT).bold;
+	const columns = process.stdout.columns || 100;
+	const all = [...commands, ...skills];
+	const pad = Math.min(24, Math.max(...all.map(c => c.name.length)) + 3);
+	const row = (label: string, text: string) =>
+		`    ${name(label.padEnd(pad))}${oneLine(text, columns - pad - 6)}`;
+	const keys: [string, string][] = [
+		['/', 'open the menu; type to filter it'],
+		['↑ ↓', 'choose in the menu, or go through history'],
+		['Tab', 'complete a command so you can add to it'],
+		['\\ then Enter', 'start a new line (or Ctrl+J)'],
+		['Ctrl+C', 'stop Claude, clear the line, or exit'],
+		['Ctrl+L', 'clear the screen'],
+	];
+	const lines = [
+		`  ${chalk.bold('Commands')}`,
+		...commands.map(c => row(`/${c.name}`, c.description)),
+		'',
+		`  ${chalk.bold('Skills')}`,
+		...(skills.length
+			? skills.map(s => row(`/${s.name}`, s.description))
+			: [chalk.dim('    No skills found.')]),
+		'',
+		`  ${chalk.bold('Keys')}`,
+		...keys.map(
+			([key, text]) =>
+				`    ${chalk.hex(CODE)(key.padEnd(pad))}${chalk.dim(text)}`,
+		),
+	];
+	process.stdout.write(`\n${lines.join('\n')}\n\n`);
 }
 
 export function note(text: string): void {
