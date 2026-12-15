@@ -214,3 +214,29 @@ export async function contextTiers(info: {
 export function diagnosticText(d: Diagnostic): string {
 	return d.level === 'error' ? `${d.message}, so it was skipped` : d.message;
 }
+
+/**
+ * Splits `total` cells between `values` in proportion, largest remainders
+ * first. Every non-zero value gets at least one cell and none goes below zero.
+ */
+export function shares(values: number[], total: number): number[] {
+	const sum = values.reduce((a, b) => a + b, 0);
+	if (!sum || total <= 0) return values.map(() => 0);
+	const exact = values.map(value => (value / sum) * total);
+	const cells = exact.map((x, i) =>
+		values[i] ? Math.max(1, Math.floor(x)) : 0,
+	);
+	let left = total - cells.reduce((a, b) => a + b, 0);
+	const order = exact
+		.map((x, i) => ({rest: x - Math.floor(x), i}))
+		.filter(({i}) => values[i])
+		.sort((a, b) => b.rest - a.rest);
+	for (let k = 0; left > 0 && order.length; k++, left--)
+		cells[order[k % order.length]!.i]!++;
+	// The one-cell minimums can overshoot: take it back from the widest.
+	while (left < 0) {
+		cells[cells.indexOf(Math.max(...cells))]!--;
+		left++;
+	}
+	return cells;
+}

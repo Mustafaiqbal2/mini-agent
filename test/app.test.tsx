@@ -7,6 +7,7 @@ import {Composer, type MenuItem} from '../src/app/Composer.js';
 import {App} from '../src/app/App.js';
 import {Editor, layout} from '../src/app/editor.js';
 import {Intro} from '../src/app/Intro.js';
+import {shares} from '../src/app/model.js';
 import {isTerminalReport, wheel} from '../src/app/terminal.js';
 import {explain} from '../src/errors.js';
 import {preloadMarkdown, renderMarkdown, splitStable} from '../src/markdown.js';
@@ -304,5 +305,27 @@ describe('terminal reports', () => {
 		expect(wheel('[<80;3;4M')).toBe(-1);
 		expect(wheel('[<0;3;4M')).toBe(0);
 		expect(wheel('hello')).toBe(0);
+	});
+});
+
+describe('context bar', () => {
+	it('fills the bar exactly, never with a negative share', () => {
+		for (const values of [
+			[279, 312, 0, 0],
+			[279, 312, 1450, 0],
+			[279, 312, 1450, 9],
+			[1, 1, 1, 100000],
+			[5, 0, 0, 0],
+			[0, 0, 0, 0],
+		]) {
+			const cells = shares(values, 72);
+			expect(cells.every(n => n >= 0)).toBe(true);
+			if (values.some(Boolean))
+				expect(cells.reduce((a, b) => a + b)).toBe(72);
+			values.forEach((value, i) => {
+				if (value) expect(cells[i]).toBeGreaterThan(0);
+				else expect(cells[i]).toBe(0);
+			});
+		}
 	});
 });

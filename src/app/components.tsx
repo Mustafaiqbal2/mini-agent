@@ -21,6 +21,7 @@ import {
 	type Item,
 	type Live,
 	type Panel,
+	shares,
 	type Stats,
 	tokens,
 } from './model.js';
@@ -638,17 +639,11 @@ function ContextView({
 }) {
 	const bar = Math.max(20, Math.min(columns, 72));
 	const sum = item.tiers.reduce((n, tier) => n + tier.tokens, 0) || 1;
-	let used = 0;
-	const segments = item.tiers.map((tier, i) => {
-		const last = i === item.tiers.length - 1;
-		const cells = last
-			? bar - used
-			: tier.tokens
-				? Math.max(1, Math.round((tier.tokens / sum) * bar))
-				: 0;
-		used += cells;
-		return {tier, cells};
-	});
+	const widths = shares(
+		item.tiers.map(tier => tier.tokens),
+		bar,
+	);
+	const segments = item.tiers.map((tier, i) => ({tier, cells: widths[i]!}));
 	const label = 15;
 	const text = Math.max(24, Math.min(columns - label - 12, 44));
 	return (

@@ -4,7 +4,7 @@
 
 A read-only Node.js coding agent powered by Claude Sonnet 5.5. Ask about a project in plain English and watch which [Agent Skills](https://agentskills.io/specification) Claude opens. In the terminal, `○` means available and `●` means the instructions are in the conversation.
 
-![mini-agent in a terminal: the / menu, a question that loads welcome-me, the streamed answer and /context](docs/demo.gif)
+![mini-agent in a terminal: the intro, the / menu, a question that loads welcome-me, a weather question that loads nothing, and /context](docs/demo.gif)
 
 <sub>Recorded with the local API fake the tests use, so Claude's side of this session is scripted. Everything on screen is the real CLI.</sub>
 
