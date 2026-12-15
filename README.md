@@ -4,6 +4,10 @@
 
 A read-only Node.js coding agent powered by Claude Sonnet 5.5. Ask about a project in plain English and watch which [Agent Skills](https://agentskills.io/specification) Claude opens. In the terminal, `○` means available and `●` means the instructions are in the conversation.
 
+![mini-agent in a terminal: the / menu, a question that loads welcome-me, the streamed answer and /context](docs/demo.gif)
+
+<sub>Recorded with the local API fake the tests use, so Claude's side of this session is scripted. Everything on screen is the real CLI.</sub>
+
 ## Run it
 
 Use Node 22.12 or newer, Git and Claude credentials (`ANTHROPIC_API_KEY` or `ant auth login`). From Bash, zsh or PowerShell 7+, run the following command.
@@ -12,7 +16,7 @@ Use Node 22.12 or newer, Git and Claude credentials (`ANTHROPIC_API_KEY` or `ant
 git clone https://github.com/Mustafaiqbal2/mini-agent && cd mini-agent && npm ci && node dist/cli.js "new to this project what should i do"
 ```
 
-From an existing checkout, `npm ci` installs and builds the CLI. Run `node dist/cli.js "<prompt>"` separately for each example so they start with empty histories.
+From an existing checkout, `npm ci` installs and builds the CLI. Run `node dist/cli.js` with no prompt for the interactive session shown above, or `node dist/cli.js "<prompt>"` for one question. Run each example below separately so it starts with an empty history.
 
 | Prompt | What to watch for |
 | --- | --- |
@@ -42,11 +46,19 @@ Enter `/context` in a session, or run `node dist/cli.js /context`. It shows the 
 
 After the 3P update, `internal-comms` turns green with its size, and its resources line shows `1 of 5 files` with `examples/3p-updates.md`. The other four files and both other skills stay on disk. `/clear` empties it again.
 
-## Browse without an API key
+## The interactive session
 
-Run `node dist/cli.js` and enter `/skills`. Search by name or description. Typing `tour` finds `welcome-me`. Use the arrow keys to preview a skill, Enter to draft a command, or Esc to go back. Only submitting a prompt calls Claude.
+`node dist/cli.js` opens a full-screen session built on [Ink](https://github.com/vadimdemedes/ink), the React renderer behind Claude Code and Command Code's own CLI. It follows their conventions, so it should feel familiar:
 
-![Recording of the local skill picker filtering by tour and drafting a welcome-me command](docs/skills.gif)
+- **`/` opens the command menu.** It fuzzy-matches commands and skills by name and description, so `/tour` finds `welcome-me`. Enter runs the highlighted entry and Tab completes it so you can add text.
+- **`@` mentions a file.** The menu searches the project's files (respecting `.gitignore`) and inserts the path.
+- **`/skills` opens a browser.** Use ↑↓ to see each skill's description, scope, path and supporting files, and whether it is in context. Enter drafts the command without running it. Browsing never calls Claude, so it works without an API key.
+- **While Claude works** you see its thinking summaries, each tool call and its result, and the answer streaming in as formatted Markdown with highlighted code and tables. Esc interrupts, and anything you type meanwhile is queued for when it finishes.
+- **The composer** has a real cursor, history on ↑↓, multi-line input with `\` + Enter or Alt+Enter, and collapses big pastes into one token. `?` shows every shortcut. Ctrl+C twice exits with a summary of the session.
+
+The footer shows which skills are loaded (`○○●`), the model, the branch and the size of the last request. The window title shows when Claude is working.
+
+The first screen appears in about a second: the CLI is bundled with esbuild, and the SDK and Markdown renderer load after the first frame. When stdin or stdout is not a terminal, or with `-q`, the CLI falls back to plain streaming output.
 
 - `--skills` prints the catalog. You may see your own skills alongside the three bundled ones. `-C <folder>` points the CLI at another project.
 - In a session, `/welcome-me` explicitly requests a skill. Loaded instructions stay in the conversation until `/clear` or `/exit`. Slash commands work as arguments too, including in Git Bash, which would otherwise turn `/context` into a path under the Git folder.
@@ -71,7 +83,7 @@ npm test
 npm run typecheck
 ```
 
-No key needed. [CI](.github/workflows/ci.yml) runs them on Linux, macOS and Windows with Node 22 and 24, then runs `--help`, `--skills` and `/context` with no credentials at all. The [tests](test/) use the real SDK against a local streaming Messages API fake. They script Claude's choices and check the requests, tool results and terminal output. For example, the [weather test](test/agent.test.ts) checks that the catalog names `welcome-me` while its instructions and required header are absent. The prompts above let you test Sonnet's own judgment.
+No key needed. [CI](.github/workflows/ci.yml) runs them on Linux, macOS and Windows with Node 22 and 24, then runs `--help`, `--skills` and `/context` with no credentials at all. The [tests](test/) use the real SDK against a local streaming Messages API fake. They script Claude's choices and check the requests, tool results and terminal output. The [interface tests](test/app.test.tsx) drive the Ink app with ink-testing-library: the `/` menu, Tab completion, history, pastes and a full question from prompt to summary. For example, the [weather test](test/agent.test.ts) checks that the catalog names `welcome-me` while its instructions and required header are absent. The prompts above let you test Sonnet's own judgment.
 
 ## Time spent
 
@@ -79,13 +91,13 @@ About two hours in total, including the first rough draft. The second pass, afte
 
 ## Challenges
 
-- **The exact greeting.** The [registry's welcome-me](https://github.com/CommandCodeAI/agent-skills/blob/main/skills/welcome-me/SKILL.md) specifies a different greeting. I wrote [this one](.skills/welcome-me/SKILL.md) for the brief. The greeting lives in the skill. The [terminal renderer](src/ui.ts) preserves the literal `>` on quote lines.
+- **The exact greeting.** The [registry's welcome-me](https://github.com/CommandCodeAI/agent-skills/blob/main/skills/welcome-me/SKILL.md) specifies a different greeting. I wrote [this one](.skills/welcome-me/SKILL.md) for the brief. The greeting lives in the skill. The [Markdown renderer](src/markdown.ts) preserves the literal `>` on quote lines.
 - **A file read means two different things.** A line range is useful for source code. A partial read of a skill could leave out its most important instruction. The loader always delivers the whole skill or reports an error.
 - **Git can reveal a skill accidentally.** A diff could include the entire file that introduced a skill. The changelog tool returns dates, refs and commit subjects. Search returns paths and skips the project's skill directories.
 
 ## How AI was used
 
-I chose file-read activation, the two registry skills and the read-only scope. Claude Code helped research the spec and registry, wrote most of the initial code and tests, and checked the Sonnet settings against the API docs. I used Codex for a review pass to simplify the tools, make skill loading visible in the terminal, and test the compiled CLI against the local API fake. A last pass with Claude Code added `/context`, the end-of-run summary, Git Bash support for slash commands and CI on all three operating systems, and moved the colours to Shades of Purple.
+I chose file-read activation, the two registry skills and the read-only scope. Claude Code helped research the spec and registry, wrote most of the initial code and tests, and checked the Sonnet settings against the API docs. I used Codex for a review pass to simplify the tools, make skill loading visible in the terminal, and test the compiled CLI against the local API fake. A later pass with Claude Code added `/context`, the end-of-run summary, Git Bash support for slash commands and CI on all three operating systems, and moved the colours to Shades of Purple. In the last pass I asked Claude Code to rebuild the interactive session on Ink, with Claude Code and Command Code as the reference, using mature libraries (Ink, marked-terminal, fzf, globby, cfonts) instead of hand-rolled ones. It checked each screen by driving the CLI in a pseudo-terminal and screenshotting it.
 
 ## Skills and licenses
 
