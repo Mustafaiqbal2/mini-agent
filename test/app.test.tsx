@@ -146,6 +146,32 @@ describe('markdown', () => {
 		);
 	});
 
+	it('frames code blocks, also inside numbered list items, and keeps the numbers', async () => {
+		chalk.level = 3;
+		await preloadMarkdown();
+		const out = strip(
+			renderMarkdown(
+				'2. Run:\n   ```sh\n   npm ci\n   ```\n   It builds too.\n3. Done.\n\n```js\nconst a = 1;\n```',
+				60,
+			),
+		).split('\n');
+		const box = sym.box;
+		expect(out[0]).toBe('  2. Run:');
+		expect(out[1]).toMatch(
+			new RegExp(
+				`^ {5}\\${box.tl}${box.h}+ sh ${box.h}+\\${box.tr}$`.replace(
+					/\\\+/g,
+					'\\+',
+				),
+			),
+		);
+		expect(out[2]).toBe(`     ${box.v} npm ci ${box.v}`);
+		expect(out).toContain('     It builds too.');
+		expect(out).toContain('  3. Done.');
+		expect(out.some(line => line.includes(' js '))).toBe(true);
+		expect(out).toContain(`${box.v} const a = 1; ${box.v}`);
+	});
+
 	it('prints finished paragraphs while the rest streams, but never splits a code block', () => {
 		expect(splitStable('one\n\ntwo')).toEqual(['one\n\n', 'two']);
 		expect(splitStable('```\na\n\nb')).toEqual(['', '```\na\n\nb']);

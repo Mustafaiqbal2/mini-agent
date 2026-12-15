@@ -4,7 +4,7 @@
 
 import chalk from 'chalk';
 import {highlight as colorize, supportsLanguage} from 'cli-highlight';
-import type {Marked, Token, Tokens} from 'marked';
+import type {Marked, Tokens} from 'marked';
 import stringWidth from 'string-width';
 import wrapAnsi from 'wrap-ansi';
 import {hex, sym, unicode} from './theme.js';
@@ -123,12 +123,9 @@ function parser(width: number): Marked {
 				const lines = token.raw.trimEnd().split('\n');
 				return `${lines.map(line => c(hex.yellow).bold(line)).join('\n')}\n\n`;
 			},
-			// Lists get a hanging indent, so wrapped lines stay under their text.
+			// Lists get a hanging indent, so wrapped lines stay under their text,
+			// and a code block or nested list inside an item sits under its text.
 			list(token: Tokens.List) {
-				const handled = (t: Token) =>
-					['text', 'paragraph', 'space', 'list'].includes(t.type);
-				if (token.items.some(item => !item.tokens.every(handled)))
-					return false;
 				const start = Number(token.start) || 1;
 				const marks = token.items.map((_, i) =>
 					token.ordered ? `${start + i}.` : sym.bullet,
@@ -137,41 +134,42 @@ function parser(width: number): Marked {
 				const room = Math.max(10, width - 3 - markWidth);
 				const pad = ' '.repeat(markWidth + 1);
 				const items = token.items.map((item, i) => {
-					const text = item.tokens
-						.filter(
-							t => t.type === 'text' || t.type === 'paragraph',
-						)
-						.map(t =>
-							'tokens' in t && t.tokens
-								? this.parser.parseInline(t.tokens)
-								: (t as Tokens.Text).text,
-						)
-						.join('\n');
 					const mark = c(hex.accent)(marks[i]!.padStart(markWidth));
-					const lines = wrapAnsi(text, room, {trim: true})
-						.split('\n')
-						.map(
-							(line, n) => `  ${n ? pad.slice(1) : mark} ${line}`,
-						);
-					// A nested list sits under the text of its item.
-					for (const nested of item.tokens.filter(
-						t => t.type === 'list',
-					)) {
-						const raw = nested.raw.replace(
+					const lines: string[] = [];
+					const lead = () => (lines.length ? pad.slice(1) : mark);
+					for (const t of item.tokens) {
+						if (t.type === 'space') continue;
+						if (t.type === 'text' || t.type === 'paragraph') {
+							const text =
+								'tokens' in t && t.tokens
+									? this.parser.parseInline(t.tokens)
+									: (t as Tokens.Text).text;
+							for (const line of wrapAnsi(text, room, {
+								trim: true,
+							}).split('\n'))
+								lines.push(`  ${lead()} ${line}`);
+							continue;
+						}
+						// Any other block is rendered on its own at the item's width.
+						const nested = t.type === 'list';
+						const indent = nested ? pad : `  ${pad}`;
+						const raw = t.raw.replace(
 							new RegExp(
-								`^ {0,${/^ */.exec(nested.raw)![0].length}}`,
+								`^ {0,${/^ */.exec(t.raw)![0].length}}`,
 								'gm',
 							),
 							'',
 						);
-						const inner = parser(width - pad.length).parse(raw, {
-							async: false,
-						});
-						for (const line of inner
-							.replace(/\n+$/, '')
-							.split('\n'))
-							lines.push(pad + line);
+						const inner = parser(
+							Math.max(20, width - indent.length),
+						)
+							.parse(raw, {async: false})
+							.replace(/\n+$/, '');
+						if (!lines.length) lines.push(`  ${mark}`);
+						for (const line of inner.split('\n'))
+							lines.push(line ? indent + line : '');
 					}
+					if (!lines.length) lines.push(`  ${mark}`);
 					return lines.join('\n');
 				});
 				return `${items.join('\n')}\n\n`;
