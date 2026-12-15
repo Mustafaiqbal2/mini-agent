@@ -8,7 +8,7 @@ import {Box, Text, useAnimation, useInput} from 'ink';
 import Gradient from 'ink-gradient';
 import Spinner from 'ink-spinner';
 import type {ReactNode} from 'react';
-import {renderMarkdown} from '../markdown.js';
+import {codeBlock, renderMarkdown} from '../markdown.js';
 import type {Diagnostic, Skill} from '../skills.js';
 import {hex, sym, unicode} from '../theme.js';
 import type {ToolEvent} from '../tools.js';
@@ -61,14 +61,53 @@ export function Logo({
 	const font = columns >= 92 ? 'block' : columns >= 44 ? 'tiny' : undefined;
 	const text = unicode && font ? logoText(font) : '';
 	return text ? (
-		<Gradient colors={colors}>
-			<Text>{text}</Text>
-		</Gradient>
+		<Text>{paint(text, colors)}</Text>
 	) : (
 		<Text bold color={colors[0]}>
 			mini-agent
 		</Text>
 	);
+}
+
+const painted = new Map<string, string>();
+
+/**
+ * The logo with its colours running left to right, worked out once and
+ * kept: redoing it on every frame made animations stutter.
+ */
+function paint(text: string, colors: string[]): string {
+	const key = `${colors.join()}\n${text}`;
+	let out = painted.get(key);
+	if (out !== undefined) return out;
+	const lines = text.split('\n');
+	const width = Math.max(1, ...lines.map(line => line.length));
+	const steps = 32;
+	const colorAt = (x: number) => {
+		const t =
+			(Math.round((x / width) * steps) / steps) * (colors.length - 1);
+		const i = Math.min(colors.length - 2, Math.floor(t));
+		return mix(colors[i]!, colors[i + 1] ?? colors[i]!, t - i);
+	};
+	out = lines
+		.map(line => {
+			let result = '';
+			let run = '';
+			let current = '';
+			for (let x = 0; x < line.length; x++) {
+				const color = colorAt(x);
+				if (color !== current && run) {
+					result += chalk.hex(current)(run);
+					run = '';
+				}
+				current = color;
+				run += line[x];
+			}
+			return run ? result + chalk.hex(current)(run) : result;
+		})
+		.join('\n');
+	if (painted.size > 64) painted.clear();
+	painted.set(key, out);
+	return out;
 }
 
 /** A short label on a coloured background: the quickest thing for the eye to find. */
@@ -217,19 +256,22 @@ const TOOLS: Record<string, {label: string; bg: string; fg?: string}> = {
 	skill: {label: 'SKILL', bg: hex.pink, fg: hex.white},
 	resource: {label: 'RESOURCE', bg: hex.orange},
 	read: {label: 'READ', bg: hex.code},
-	list: {label: 'LIST', bg: hex.mint},
+	list: {label: 'LIST', bg: hex.muted},
+	write: {label: 'WRITE', bg: hex.mint},
+	edit: {label: 'EDIT', bg: hex.accent, fg: hex.white},
 	search: {label: 'SEARCH', bg: hex.muted},
 	git: {label: 'GIT', bg: hex.yellow},
 	error: {label: 'ERROR', bg: hex.red, fg: hex.white},
 };
 
-function ToolLine({event}: {event: ToolEvent}) {
+function ToolLine({event, columns}: {event: ToolEvent; columns: number}) {
 	const failed = Boolean(event.error) || event.kind === 'error';
 	const kind =
 		event.kind === 'git' && !event.target.startsWith('git')
 			? 'search'
 			: event.kind;
 	const style = TOOLS[kind] ?? TOOLS.read!;
+	const changed = event.kind === 'write' || event.kind === 'edit';
 	const target =
 		event.kind === 'skill'
 			? hex.pink
@@ -262,7 +304,7 @@ function ToolLine({event}: {event: ToolEvent}) {
 					color={
 						failed
 							? hex.red
-							: event.kind === 'skill'
+							: event.kind === 'skill' || changed
 								? hex.mint
 								: hex.muted
 					}
@@ -276,6 +318,17 @@ function ToolLine({event}: {event: ToolEvent}) {
 					{result}
 				</Text>
 			)}
+			{event.preview && !failed ? (
+				<Box paddingLeft={6}>
+					<Text>
+						{codeBlock(
+							event.preview.text,
+							event.preview.lang,
+							Math.max(20, columns - 6),
+						)}
+					</Text>
+				</Box>
+			) : null}
 		</Box>
 	);
 }
@@ -462,7 +515,7 @@ export function ItemView({
 						previous === 'tool' || previous === 'claude' ? 0 : 1
 					}
 				>
-					<ToolLine event={item.event} />
+					<ToolLine event={item.event} columns={columns} />
 				</Box>
 			);
 		case 'summary':

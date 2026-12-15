@@ -108,22 +108,28 @@ function example(examples: typeof EXAMPLES, t: number) {
 	return {question, skill, shown, answer};
 }
 
+// The card types at a steady pace, but never more than a few characters in
+// one frame: a slow frame then delays the text a little instead of making it
+// jump ahead, which is what made the typing look like it was buffering.
+const FRAME_MS = 20;
 const LOGO_MS = 700;
-const CHAR_MS = 14;
-const PAUSE_MS = 160;
+const CHAR_MS = 9;
+const MAX_STEP = 4;
+/** The pause between lines, counted in characters. */
+const PAUSE = 10;
+// The stars change less often than the text, so most frames only rewrite the typing line.
+const SKY_MS = 110;
 
 const length = (line: Line) => line.reduce((n, [text]) => n + text.length, 0);
 const CARD_TEXT = Math.max(...SCRIPT.map(length));
 
-/** When each line starts typing, in ms from the start. */
+/** Where each line starts, in characters typed so far (pauses included). */
 const STARTS = SCRIPT.reduce<number[]>((starts, line, i) => {
-	const previous = i
-		? starts[i - 1]! + length(SCRIPT[i - 1]!) * CHAR_MS
-		: LOGO_MS;
-	starts.push(previous + (i ? PAUSE_MS : 0));
+	const previous = i ? starts[i - 1]! + length(SCRIPT[i - 1]!) : 0;
+	starts.push(previous + (i && length(line) ? PAUSE : 0));
 	return starts;
 }, []);
-const DONE = STARTS.at(-1)! + length(SCRIPT.at(-1)!) * CHAR_MS;
+const DONE = STARTS.at(-1)! + length(SCRIPT.at(-1)!);
 
 /** The intro needs room for the logo and the card; smaller windows go straight to the session. */
 export function introFits(columns: number, rows: number): boolean {
@@ -264,31 +270,44 @@ export function Intro({
 		() => EXAMPLES.filter(([, skill]) => !skill || skills.includes(skill)),
 		[skills],
 	);
-	const {time} = useAnimation({interval: 50});
-	const skipped = useRef<number | undefined>(undefined);
+	const {time} = useAnimation({interval: FRAME_MS});
+	const skipped = useRef(false);
+	const typed = useRef(0);
+	const doneAt = useRef<number | undefined>(undefined);
 	const stars = useMemo(() => makeStars(columns, rows), [columns, rows]);
-	const now = skipped.current === undefined ? time : Math.max(time, DONE);
+	const target = Math.max(0, (time - LOGO_MS) / CHAR_MS);
+	typed.current = skipped.current
+		? DONE
+		: Math.min(DONE, target, Math.floor(typed.current) + MAX_STEP);
+	const now = typed.current;
 	const done = now >= DONE;
+	if (done) doneAt.current ??= time;
+	const skyStep = Math.floor(time / SKY_MS);
+	const night = useMemo(
+		() => sky(stars, columns, rows, skyStep * SKY_MS),
+		[stars, columns, rows, skyStep],
+	);
 
 	useInput((input, key) => {
 		if (isTerminalReport(input)) return;
 		if (key.escape || (key.return && done)) return onDone();
-		if (!done) skipped.current = time;
+		if (!done) skipped.current = true;
 	});
 
-	const fade = Math.min(1, time / LOGO_MS);
+	// Twelve steps of fade are enough for the eye, and each is coloured only once.
+	const fade = Math.round(Math.min(1, time / LOGO_MS) * 12) / 12;
 	const blink = Math.floor(time / 530) % 2 === 0;
 	const typing = SCRIPT.findIndex(
-		(line, i) => now < STARTS[i]! + length(line) * CHAR_MS,
+		(line, i) => now < STARTS[i]! + length(line),
 	);
 	const width = CARD_TEXT + 8;
-	const loop = done ? example(examples, now - DONE) : undefined;
+	const loop = done ? example(examples, time - doneAt.current!) : undefined;
 	const holding = loop?.shown === loop?.question.length;
 
 	return (
 		<Box width={columns} height={rows}>
 			<Box position="absolute">
-				<Text>{sky(stars, columns, rows, time)}</Text>
+				<Text>{night}</Text>
 			</Box>
 			<Box
 				position="absolute"
@@ -331,7 +350,7 @@ export function Intro({
 								0,
 								Math.min(
 									length(line),
-									Math.floor((now - STARTS[i]!) / CHAR_MS),
+									Math.floor(now - STARTS[i]!),
 								),
 							)}
 							cursor={!done && i === typing}

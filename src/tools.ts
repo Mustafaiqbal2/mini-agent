@@ -1,8 +1,17 @@
 // read_file is the only tool that returns file contents. The other tools
 // list paths or summarize Git history, so a search cannot activate a skill.
+// write_file and edit_file change files inside the project, never in .git,
+// a secrets file or a skill folder.
 
 import {execFile} from 'node:child_process';
-import {readdir, readFile, realpath, stat} from 'node:fs/promises';
+import {
+	mkdir,
+	readdir,
+	readFile,
+	realpath,
+	stat,
+	writeFile,
+} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {promisify} from 'node:util';
@@ -66,6 +75,32 @@ const FindFiles = z.strictObject({
 		.describe('Only return paths of files containing this literal text.'),
 });
 
+const WriteFile = z.strictObject({
+	file_path: z
+		.string()
+		.min(1)
+		.describe(
+			'The file to create or replace, relative to the project root.',
+		),
+	content: z.string().describe('The complete new contents of the file.'),
+});
+const EditFile = z.strictObject({
+	file_path: z
+		.string()
+		.min(1)
+		.describe('The file to change, relative to the project root.'),
+	old_text: z
+		.string()
+		.min(1)
+		.describe(
+			'The exact text to replace, copied from the file. It must occur exactly once: include enough surrounding lines to make it unique.',
+		),
+	new_text: z.string().describe('The text to put in its place.'),
+});
+
+/** How many lines of a change the terminal shows. */
+const PREVIEW_LINES = 16;
+
 const TOOLS = {
 	read_file: {
 		schema: ReadFile,
@@ -86,6 +121,16 @@ const TOOLS = {
 		description:
 			'List Git-tracked project files, optionally searching their contents. Returns paths only. For skills, use the catalog instead.',
 	},
+	write_file: {
+		schema: WriteFile,
+		description:
+			'Create a file in the project, or replace one completely, with the given contents. Folders are created as needed. To change part of an existing file, use edit_file instead.',
+	},
+	edit_file: {
+		schema: EditFile,
+		description:
+			'Change part of an existing file: replace old_text, which must occur exactly once, with new_text. Read the file first so old_text matches it exactly.',
+	},
 };
 
 /** Tool definitions for the Messages API, with JSON Schemas generated from the zod schemas. */
@@ -105,10 +150,20 @@ export const toolDefinitions: Anthropic.Tool[] = Object.entries(TOOLS).map(
 /** What the UI shows for each tool call. */
 export type ToolEvent = {
 	type: 'tool';
-	kind: 'skill' | 'resource' | 'read' | 'list' | 'git' | 'error';
+	kind:
+		| 'skill'
+		| 'resource'
+		| 'read'
+		| 'list'
+		| 'git'
+		| 'write'
+		| 'edit'
+		| 'error';
 	target: string;
 	/** What came back, in a few words: "84 lines", "3 folders, 9 files". */
 	detail?: string;
+	/** For a change: the new code, or a diff, to show as a code block. */
+	preview?: {lang: string; text: string};
 	error?: string;
 };
 
@@ -193,6 +248,10 @@ export class Toolbox {
 				return this.gitLog(GitLog.parse(input));
 			case 'find_files':
 				return this.findFiles(FindFiles.parse(input));
+			case 'write_file':
+				return this.writeFile(WriteFile.parse(input));
+			case 'edit_file':
+				return this.editFile(EditFile.parse(input));
 			default:
 				throw new ToolError(`There is no tool named ${name}.`);
 		}
@@ -417,6 +476,136 @@ export class Toolbox {
 	}
 
 	/** Apply the same boundary to file reads, directory listings and explicit skills. */
+	private async writeFile({
+		file_path,
+		content,
+	}: z.infer<typeof WriteFile>): Promise<ToolOutput> {
+		const {file, shown} = await this.writable(file_path);
+		const existed = await stat(file).then(
+			info => {
+				if (!info.isFile())
+					throw new ToolError(`${shown} is a folder, not a file.`);
+				return true;
+			},
+			(error: NodeJS.ErrnoException) => {
+				if (error instanceof ToolError) throw error;
+				return false;
+			},
+		);
+		await mkdir(path.dirname(file), {recursive: true});
+		await writeFile(file, content, 'utf8');
+		const lines = content.replace(/\n$/, '').split('\n').length;
+		return {
+			kind: 'write',
+			target: shown,
+			detail: `${existed ? 'Replaced' : 'Created'} · ${count(lines, 'line')}`,
+			preview: {lang: language(file), text: clip(content)},
+			content: `${existed ? 'Replaced' : 'Created'} ${shown} (${count(lines, 'line')}).`,
+		};
+	}
+
+	private async editFile({
+		file_path,
+		old_text,
+		new_text,
+	}: z.infer<typeof EditFile>): Promise<ToolOutput> {
+		const {file, shown} = await this.writable(file_path);
+		const text = await readFile(file, 'utf8').catch(() => {
+			throw new ToolError(
+				`${shown} does not exist. Use write_file to create it.`,
+			);
+		});
+		// Match on \n line endings and keep the file's own.
+		const crlf = text.includes('\r\n');
+		const plain = (value: string) => value.replace(/\r\n/g, '\n');
+		const current = plain(text);
+		const before = plain(old_text);
+		const after = plain(new_text);
+		const at = current.indexOf(before);
+		if (at === -1)
+			throw new ToolError(
+				`old_text was not found in ${shown}. Read the file again and copy the text exactly.`,
+			);
+		if (current.indexOf(before, at + 1) !== -1)
+			throw new ToolError(
+				`old_text occurs more than once in ${shown}. Include more surrounding lines.`,
+			);
+		const next =
+			current.slice(0, at) + after + current.slice(at + before.length);
+		await writeFile(
+			file,
+			crlf ? next.replace(/\n/g, '\r\n') : next,
+			'utf8',
+		);
+		const removed = before.split('\n');
+		const added = after ? after.split('\n') : [];
+		const line = current.slice(0, at).split('\n').length;
+		return {
+			kind: 'edit',
+			target: shown,
+			detail: `Line ${line} · +${added.length} −${removed.length}`,
+			preview: {
+				lang: 'diff',
+				text: clip(
+					[
+						...removed.map(l => `- ${l}`),
+						...added.map(l => `+ ${l}`),
+					].join('\n'),
+				),
+			},
+			content: `Edited ${shown} at line ${line}.`,
+		};
+	}
+
+	/** A path the agent may write: inside the project, not in .git, a secrets file or a skill. */
+	private async writable(input: string) {
+		const file = path.resolve(
+			this.root,
+			input.replace(/^~(?=$|[\\/])/, os.homedir()),
+		);
+		const shown = shortPath(file, this.root);
+		if (!isInside(this.root, file) || file === path.resolve(this.root))
+			throw new ToolError(
+				`${input} is outside the project, so it can't be written.`,
+			);
+		const parts = path.relative(this.root, file).split(path.sep);
+		if (
+			parts.some(part =>
+				['.git', 'node_modules'].includes(part.toLowerCase()),
+			) ||
+			SECRETS.test(path.basename(file))
+		)
+			throw new ToolError(`${shown} is off limits for writing.`);
+		if (
+			PROJECT_SKILL_DIRS.some(dir =>
+				isInside(path.join(this.root, dir), file),
+			) ||
+			this.skills.some(skill => isInside(skill.dir, file))
+		)
+			throw new ToolError(
+				`${shown} is inside a skill. Skills are not changed from here.`,
+			);
+		// A link (including a Windows junction) must not lead out of the project.
+		let dir = path.dirname(file);
+		while (
+			!(await stat(dir).then(
+				() => true,
+				() => false,
+			))
+		)
+			dir = path.dirname(dir);
+		const [root, real] = await Promise.all([
+			realpath(this.root),
+			realpath(dir),
+		]);
+		const target = await realpath(file).catch(() => file);
+		if (!isInside(root, real) || path.relative(file, target) !== '')
+			throw new ToolError(
+				`${shown} points through a link. Use the original path.`,
+			);
+		return {file, shown};
+	}
+
 	private async resolve(input: string) {
 		const file = path.resolve(
 			this.root,
@@ -470,6 +659,36 @@ export class Toolbox {
 		}
 		return {file: target, owner};
 	}
+}
+
+/** The highlight.js language for a file, from its extension. */
+function language(file: string): string {
+	const ext = path.extname(file).slice(1).toLowerCase();
+	const names: Record<string, string> = {
+		ts: 'typescript',
+		tsx: 'typescript',
+		js: 'javascript',
+		mjs: 'javascript',
+		cjs: 'javascript',
+		jsx: 'javascript',
+		py: 'python',
+		rb: 'ruby',
+		rs: 'rust',
+		md: 'markdown',
+		yml: 'yaml',
+		sh: 'bash',
+	};
+	return names[ext] ?? ext;
+}
+
+/** The first lines of a change, and how many more there are. */
+function clip(text: string): string {
+	const lines = text.replace(/\n$/, '').split('\n');
+	if (lines.length <= PREVIEW_LINES) return lines.join('\n');
+	return [
+		...lines.slice(0, PREVIEW_LINES),
+		`… ${count(lines.length - PREVIEW_LINES, 'more line')}`,
+	].join('\n');
 }
 
 function count(n: number, noun: string): string {

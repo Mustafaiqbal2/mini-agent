@@ -3,7 +3,9 @@
 // Quote lines print exactly as written, so `> Welcome to our agent!` keeps its `>`.
 
 import chalk from 'chalk';
+import {highlight as colorize, supportsLanguage} from 'cli-highlight';
 import type {Marked, Token, Tokens} from 'marked';
+import stringWidth from 'string-width';
 import wrapAnsi from 'wrap-ansi';
 import {hex, sym, unicode} from './theme.js';
 
@@ -112,6 +114,10 @@ function parser(width: number): Marked {
 	);
 	md.use({
 		renderer: {
+			// Code sits in its own frame, labelled with its language, like other terminal agents.
+			code(token: Tokens.Code) {
+				return `${codeBlock(token.text, token.lang ?? '', width)}\n\n`;
+			},
 			// The skill decides the exact wording and line breaks of quotes.
 			blockquote(token: Tokens.Blockquote) {
 				const lines = token.raw.trimEnd().split('\n');
@@ -180,6 +186,57 @@ function parser(width: number): Marked {
 	});
 	cache.set(width, md);
 	return md;
+}
+
+/** Code highlighted in the theme's colours, in a rounded frame with its language on top. */
+export function codeBlock(code: string, lang: string, width: number): string {
+	const language = lang.trim().split(/\s+/)[0]?.toLowerCase() ?? '';
+	let body = code.replace(/\t/g, '  ').replace(/\n+$/, '');
+	if (chalk.level) {
+		try {
+			body = colorize(body, {
+				language:
+					language && supportsLanguage(language)
+						? language
+						: undefined,
+				ignoreIllegals: true,
+				theme: highlight,
+			});
+		} catch {
+			// Unknown or broken input: show it uncoloured.
+		}
+	}
+	const room = Math.max(10, width - 4);
+	const lines = body
+		.split('\n')
+		.flatMap(line =>
+			wrapAnsi(line, room, {hard: true, trim: false}).split('\n'),
+		);
+	const inner = Math.min(
+		room,
+		Math.max(language.length + 4, ...lines.map(line => stringWidth(line))),
+	);
+	const box = sym.box;
+	const border = c(hex.faint);
+	const label = language ? `${box.h} ${c(hex.accent).bold(language)} ` : '';
+	const top =
+		border(box.tl) +
+		border(label ? box.h : '') +
+		label.replace(box.h, border(box.h)) +
+		border(
+			box.h.repeat(
+				Math.max(0, inner + 2 - (label ? language.length + 4 : 0)),
+			),
+		) +
+		border(box.tr);
+	return [
+		top,
+		...lines.map(
+			line =>
+				`${border(box.v)} ${line}${' '.repeat(Math.max(0, inner - stringWidth(line)))} ${border(box.v)}`,
+		),
+		border(box.bl + box.h.repeat(inner + 2) + box.br),
+	].join('\n');
 }
 
 /** Markdown as it should look in a terminal `width` columns wide. */

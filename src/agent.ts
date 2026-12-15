@@ -154,7 +154,7 @@ export class Agent {
 			const note = text || thoughtsOf(message);
 			if (note) this.options.onEvent({type: 'narration', text: note});
 			toolCalls += calls.length;
-			// The tools are fast and read-only, so they run one by one, in the order Claude asked.
+			// The tools are fast, and a write must land before a later read, so they run one by one, in the order Claude asked.
 			const results: Anthropic.ToolResultBlockParam[] = [];
 			for (const call of calls)
 				results.push(await this.toolbox.run(call));
@@ -241,7 +241,7 @@ function finalAnswer(text: string, message: Anthropic.Message): string {
 export function systemPrompt(root: string, skills: Skill[]): string {
 	const base = `You are mini-agent, a small coding agent that runs in the user's terminal. You are working in the project at ${root}.
 
-Use read_directory to explore a folder, find_files to locate code, read_file to inspect it, and git_log for recent commits. You cannot edit files or run other commands. When a task needs that, tell the user exactly what to run or change.
+Use read_directory to explore a folder, find_files to locate code, read_file to inspect it, and git_log for recent commits. When the user asks you to write or change code, do it: read a file before you change it, use edit_file for a focused change and write_file for a new file, and keep changes small. You cannot run commands, so tell the user exactly what to run to try the change. Show code in your answer in fenced code blocks with a language.
 
 Ground project advice in the files and Git history. If the question is unrelated to the project, answer directly without inspecting files. The user sees your tool calls as progress. Make the final answer stand on its own in concise Markdown.`;
 

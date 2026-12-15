@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Mustafaiqbal2/mini-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/Mustafaiqbal2/mini-agent/actions/workflows/ci.yml)
 
-A read-only Node.js coding agent powered by Claude Sonnet 5.5. Ask about a project in plain English and watch which [Agent Skills](https://agentskills.io/specification) Claude opens. In the terminal, `○` means available and `●` means the instructions are in the conversation.
+A small Node.js coding agent powered by Claude Sonnet 5.5. Ask about a project in plain English and watch which [Agent Skills](https://agentskills.io/specification) Claude opens. In the terminal, `○` means available and `●` means the instructions are in the conversation.
 
 ![mini-agent in a terminal: the intro, the / menu, a question that loads welcome-me, a weather question that loads nothing, and /context](docs/demo.gif)
 
@@ -23,6 +23,8 @@ From an existing checkout, `npm ci` installs and builds the CLI. Run `node dist/
 | `new to this project what should i do` | **welcome-me** opens. The answer starts with `> Welcome to our agent!` and gives first steps based on the project files. |
 | `what's the weather?` | **No skills loaded.** Claude sees the catalog and answers without reading the welcome instructions. |
 | `write a changelog for the recent commits` | **changelog-generator** opens, then `git_log` supplies the recent commits. |
+
+To see it write code, ask for something small, such as `add a script that prints the skill catalog as JSON`. A new file appears under a **WRITE** badge as a highlighted code block, and a change to an existing file under **EDIT** as a red and green diff.
 
 To see a skill use a supporting file, try `write a 3P update for the CLI team for Dec 7-11: we shipped skill discovery, next is streaming, no blockers`. Look for **internal-comms** followed by `examples/3p-updates.md`.
 
@@ -58,7 +60,7 @@ After the 3P update, `internal-comms` turns green with its size, and its resourc
 - **`/` opens the command menu.** It fuzzy-matches commands and skills by name and description, so `/tour` finds `welcome-me`. Enter runs the highlighted entry and Tab completes it so you can add text.
 - **`@` mentions a file.** The menu searches the project's files (respecting `.gitignore`) and inserts the path.
 - **`/skills` opens a browser.** Use ↑↓ to see each skill's description, scope, path and supporting files, and whether it is in context. Enter drafts the command without running it. Browsing never calls Claude, so it works without an API key.
-- **While Claude works** you see its thinking summaries, each tool call and its result, and the answer streaming in as formatted Markdown with highlighted code and tables. Esc interrupts, and anything you type meanwhile is queued for when it finishes.
+- **While Claude works** you see its thinking summaries, each tool call and its result, and the answer streaming in as formatted Markdown, with tables and code in framed, highlighted blocks labelled with their language. Esc interrupts, and anything you type meanwhile is queued for when it finishes.
 - **The composer** has a real cursor, history on ↑↓, multi-line input with `\` + Enter or Alt+Enter (Shift+Enter in kitty, WezTerm and Ghostty), and collapses big pastes into one token. `?` shows every shortcut. Ctrl+C twice exits with a summary of the session.
 
 The footer shows which skills are loaded (`○○●`), the model, the branch and the size of the last request. The window title shows when Claude is working.
@@ -79,7 +81,7 @@ I followed the [client implementation guide](https://agentskills.io/client-imple
 
 [The agent loop](src/agent.ts) uses the official Anthropic SDK with `claude-sonnet-5-5` by default. It streams adaptive thinking summaries and text, requests prompt caching, validates tool inputs with Zod and sends all results from a turn back together. Cancelling or failing a request rolls back that question.
 
-Use it in projects you trust. The agent can read files, list directories, find tracked paths and inspect commit summaries. It sends the contents it reads to the model. It has no shell or file-writing tool.
+Use it in projects you trust. The agent can read files, list directories, find tracked paths and inspect commit summaries. It can also create files and edit them with exact find-and-replace, but only inside the project and never in `.git`, `node_modules`, secrets files or skill folders. Every change shows in the transcript as code or a diff. It sends the contents it reads to the model. It has no shell, so it tells you what to run.
 
 ## Tests
 
@@ -102,7 +104,7 @@ About two hours in total, including the first rough draft. The second pass, afte
 
 ## How AI was used
 
-I chose file-read activation, the two registry skills and the read-only scope. Claude Code helped research the spec and registry, wrote most of the initial code and tests, and checked the Sonnet settings against the API docs. I used Codex for a review pass to simplify the tools, make skill loading visible in the terminal, and test the compiled CLI against the local API fake. A later pass with Claude Code added `/context`, the end-of-run summary, Git Bash support for slash commands and CI on all three operating systems, and moved the colours to Shades of Purple. In the last pass I asked Claude Code to rebuild the interactive session on Ink, with Claude Code and Command Code as the reference, using mature libraries (Ink, marked-terminal, fzf, globby, cfonts) instead of hand-rolled ones. It checked each screen by driving the CLI in a pseudo-terminal and screenshotting it.
+I chose file-read activation, the two registry skills and a narrow toolset: reading, plus writing only inside the project. Claude Code helped research the spec and registry, wrote most of the initial code and tests, and checked the Sonnet settings against the API docs. I used Codex for a review pass to simplify the tools, make skill loading visible in the terminal, and test the compiled CLI against the local API fake. A later pass with Claude Code added `/context`, the end-of-run summary, Git Bash support for slash commands and CI on all three operating systems, and moved the colours to Shades of Purple. In the last pass I asked Claude Code to rebuild the interactive session on Ink, with Claude Code and Command Code as the reference, using mature libraries (Ink, marked-terminal, fzf, globby, cfonts) instead of hand-rolled ones. It checked each screen by driving the CLI in a pseudo-terminal and screenshotting it.
 
 ## Skills and licenses
 

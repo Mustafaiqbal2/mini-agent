@@ -1,4 +1,4 @@
-import {mkdir, symlink, writeFile} from 'node:fs/promises';
+import {mkdir, readFile, symlink, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import type Anthropic from '@anthropic-ai/sdk';
 import {describe, expect, it} from 'vitest';
@@ -280,5 +280,94 @@ describe('Git tools', () => {
 		expect((await call('find_files', {args: ['--no-index']})).error).toBe(
 			true,
 		);
+	});
+});
+
+describe('write_file and edit_file', () => {
+	it('creates a file, folders included, and shows the code', async () => {
+		const {root, call, events} = await setup();
+		const {text, error} = await call('write_file', {
+			file_path: 'src/math.ts',
+			content: 'export const add = (a: number, b: number) => a + b;\n',
+		});
+		expect(error).toBe(false);
+		expect(text).toBe('Created src/math.ts (1 line).');
+		expect(await readFile(path.join(root, 'src/math.ts'), 'utf8')).toBe(
+			'export const add = (a: number, b: number) => a + b;\n',
+		);
+		expect(events.at(-1)).toMatchObject({
+			kind: 'write',
+			target: 'src/math.ts',
+			detail: 'Created · 1 line',
+			preview: {lang: 'typescript'},
+		});
+	});
+
+	it('replaces exactly one match, keeps Windows line endings and shows a diff', async () => {
+		const {root, call, events} = await setup();
+		await writeFile(
+			path.join(root, 'app.js'),
+			'const a = 1;\r\nconst b = 2;\r\n',
+		);
+		const {text} = await call('edit_file', {
+			file_path: 'app.js',
+			old_text: 'const b = 2;',
+			new_text: 'const b = 3;',
+		});
+		expect(text).toBe('Edited app.js at line 2.');
+		expect(await readFile(path.join(root, 'app.js'), 'utf8')).toBe(
+			'const a = 1;\r\nconst b = 3;\r\n',
+		);
+		expect(events.at(-1)).toMatchObject({
+			kind: 'edit',
+			detail: 'Line 2 · +1 −1',
+			preview: {lang: 'diff', text: '- const b = 2;\n+ const b = 3;'},
+		});
+	});
+
+	it('asks for more context when the text is missing or appears twice', async () => {
+		const {root, call} = await setup();
+		await writeFile(path.join(root, 'twice.txt'), 'x\nx\n');
+		expect(
+			(
+				await call('edit_file', {
+					file_path: 'twice.txt',
+					old_text: 'x',
+					new_text: 'y',
+				})
+			).text,
+		).toContain('more than once');
+		expect(
+			(
+				await call('edit_file', {
+					file_path: 'twice.txt',
+					old_text: 'z',
+					new_text: 'y',
+				})
+			).text,
+		).toContain('was not found');
+		expect(
+			(
+				await call('edit_file', {
+					file_path: 'nope.txt',
+					old_text: 'z',
+					new_text: 'y',
+				})
+			).text,
+		).toContain('Use write_file');
+	});
+
+	it('never writes outside the project, into .git, secrets or skills', async () => {
+		const {call} = await setup();
+		for (const file_path of [
+			'../outside.txt',
+			'.git/config',
+			'.env',
+			'.skills/demo/SKILL.md',
+			'.agents/skills/new/SKILL.md',
+		]) {
+			const {error} = await call('write_file', {file_path, content: 'x'});
+			expect(error, file_path).toBe(true);
+		}
 	});
 });
