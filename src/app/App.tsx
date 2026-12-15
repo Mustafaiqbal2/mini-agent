@@ -250,10 +250,21 @@ export function App(props: AppProps) {
 	}).current;
 
 	const push = useCallback((...bodies: ItemBody[]) => {
-		setItems(previous => [
-			...previous,
-			...bodies.map(body => ({...body, id: ids.current++}) as Item),
-		]);
+		setItems(previous => {
+			const next = [...previous];
+			for (const body of bodies) {
+				const last = next.at(-1);
+				// A streamed answer arrives in pieces; drawing them as one document
+				// keeps lists, their numbers and code blocks inside them intact.
+				if (body.kind === 'markdown' && last?.kind === 'markdown')
+					next[next.length - 1] = {
+						...last,
+						text: last.text + body.text,
+					};
+				else next.push({...body, id: ids.current++} as Item);
+			}
+			return next;
+		});
 	}, []);
 
 	// Agent events update the live state; finished pieces go to the transcript for good.

@@ -94,7 +94,7 @@ No key needed. [CI](.github/workflows/ci.yml) runs them on Linux, macOS and Wind
 
 ## Time spent
 
-About two hours in total, including the first rough draft. The second pass, after reading Command Code's docs and registry more closely, brought activation through `read_file`, the terminal UI, code search and the tests against a fake API. The last hour went into the skill picker, `/context`, Git Bash support and CI on Linux, macOS and Windows.
+About five hours in total, including the first rough draft. The second pass, after reading Command Code's docs and registry more closely, brought activation through `read_file`, the terminal UI, code search and the tests against a fake API. Then came the skill picker, `/context`, Git Bash support and CI on Linux, macOS and Windows, and last the full-screen session, its intro and the write and edit tools.
 
 ## Challenges
 
