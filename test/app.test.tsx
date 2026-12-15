@@ -1,4 +1,5 @@
 import chalk from 'chalk';
+import stringWidth from 'string-width';
 import {render} from 'ink-testing-library';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 import {Agent, type AgentEvent} from '../src/agent.js';
@@ -170,6 +171,38 @@ describe('markdown', () => {
 		expect(out).toContain('  3. Done.');
 		expect(out.some(line => line.includes(' js '))).toBe(true);
 		expect(out).toContain(`${box.v} const a = 1; ${box.v}`);
+	});
+
+	it('fits tables to the terminal, marks task items and draws code inside quotes', async () => {
+		chalk.level = 3;
+		await preloadMarkdown();
+		const out = strip(
+			renderMarkdown(
+				[
+					'| Command | What it does |',
+					'|---|---|',
+					'| `npm test` | Runs every test, with a description long enough to need wrapping |',
+					'',
+					'- [x] done',
+					'- [ ] open',
+					'',
+					'> Run:',
+					'> ```sh',
+					'> npm ci',
+					'> ```',
+				].join('\n'),
+				40,
+			),
+		).split('\n');
+		expect(
+			Math.max(...out.map(line => stringWidth(line))),
+		).toBeLessThanOrEqual(40);
+		expect(
+			out.filter(line => line.startsWith(sym.box.v)).length,
+		).toBeGreaterThan(2);
+		expect(out).toContain('  [x] done');
+		expect(out).toContain('  [ ] open');
+		expect(out).toContain(`> ${sym.box.v} npm ci ${sym.box.v}`);
 	});
 
 	it('prints finished paragraphs while the rest streams, but never splits a code block', () => {

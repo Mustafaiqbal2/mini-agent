@@ -120,21 +120,58 @@ function parser(width: number): Marked {
 			},
 			// The skill decides the exact wording and line breaks of quotes.
 			blockquote(token: Tokens.Blockquote) {
-				const lines = token.raw.trimEnd().split('\n');
-				return `${lines.map(line => c(hex.yellow).bold(line)).join('\n')}\n\n`;
+				const quote = c(hex.yellow).bold;
+				if (
+					token.tokens.every(
+						t => t.type === 'paragraph' || t.type === 'space',
+					)
+				) {
+					const lines = token.raw.trimEnd().split('\n');
+					return `${lines.map(line => quote(line)).join('\n')}\n\n`;
+				}
+				// A quote that holds code, a list or a table is drawn, with the quote mark kept.
+				const inner = parser(Math.max(20, width - 2))
+					.parse(token.text, {async: false})
+					.replace(/\n+$/, '');
+				return `${inner
+					.split('\n')
+					.map(line => quote('>') + (line ? ` ${line}` : ''))
+					.join('\n')}\n\n`;
+			},
+			// Tables shrink their widest columns and wrap cells to fit the terminal.
+			table(token: Tokens.Table) {
+				const cells = (row: Tokens.TableCell[]) =>
+					row.map(cell => this.parser.parseInline(cell.tokens));
+				return `${drawTable(
+					cells(token.header).map(text => chalk.bold(text)),
+					token.rows.map(cells),
+					token.align,
+					width,
+				)}\n\n`;
 			},
 			// Lists get a hanging indent, so wrapped lines stay under their text,
 			// and a code block or nested list inside an item sits under its text.
 			list(token: Tokens.List) {
 				const start = Number(token.start) || 1;
-				const marks = token.items.map((_, i) =>
-					token.ordered ? `${start + i}.` : sym.bullet,
+				const marks = token.items.map((item, i) =>
+					item.task
+						? item.checked
+							? '[x]'
+							: '[ ]'
+						: token.ordered
+							? `${start + i}.`
+							: sym.bullet,
 				);
 				const markWidth = Math.max(...marks.map(m => m.length));
 				const room = Math.max(10, width - 3 - markWidth);
 				const pad = ' '.repeat(markWidth + 1);
 				const items = token.items.map((item, i) => {
-					const mark = c(hex.accent)(marks[i]!.padStart(markWidth));
+					const color = item.task
+						? item.checked
+							? hex.mint
+							: hex.muted
+						: hex.accent;
+					const mark = c(color)(marks[i]!.padStart(markWidth));
 					const lines: string[] = [];
 					const lead = () => (lines.length ? pad.slice(1) : mark);
 					for (const t of item.tokens) {
@@ -234,6 +271,62 @@ export function codeBlock(code: string, lang: string, width: number): string {
 				`${border(box.v)} ${line}${' '.repeat(Math.max(0, inner - stringWidth(line)))} ${border(box.v)}`,
 		),
 		border(box.bl + box.h.repeat(inner + 2) + box.br),
+	].join('\n');
+}
+
+/** A table in a rounded frame no wider than `width`; long cells wrap inside their column. */
+export function drawTable(
+	header: string[],
+	rows: string[][],
+	align: Array<'center' | 'left' | 'right' | null>,
+	width: number,
+): string {
+	const columns = header.length;
+	const all = [header, ...rows];
+	const widths = header.map((_, i) =>
+		Math.max(1, ...all.map(row => stringWidth(row[i] ?? ''))),
+	);
+	// Each column costs its text plus " │ "; give back space from the widest first.
+	const room = Math.max(columns * 3, width - (columns * 3 + 1));
+	while (widths.reduce((a, b) => a + b, 0) > room) {
+		const widest = widths.indexOf(Math.max(...widths));
+		if (widths[widest]! <= 3) break;
+		widths[widest]!--;
+	}
+	const box = sym.box;
+	const border = c(hex.faint);
+	const rule = (left: string, middle: string, right: string) =>
+		border(
+			left + widths.map(w => box.h.repeat(w + 2)).join(middle) + right,
+		);
+	const line = (row: string[]) => {
+		const wrapped = widths.map((w, i) =>
+			wrapAnsi(row[i] ?? '', w, {hard: true, trim: true}).split('\n'),
+		);
+		const height = Math.max(...wrapped.map(cell => cell.length));
+		return Array.from({length: height}, (_, y) =>
+			[
+				border(box.v),
+				...wrapped.map((cell, i) => {
+					const text = cell[y] ?? '';
+					const gap = Math.max(0, widths[i]! - stringWidth(text));
+					const left =
+						align[i] === 'right'
+							? gap
+							: align[i] === 'center'
+								? Math.floor(gap / 2)
+								: 0;
+					return ` ${' '.repeat(left)}${text}${' '.repeat(gap - left)} ${border(box.v)}`;
+				}),
+			].join(''),
+		).join('\n');
+	};
+	return [
+		rule(box.tl, box.t, box.tr),
+		line(header),
+		rule(box.l, box.x, box.r),
+		...rows.map(line),
+		rule(box.bl, box.b, box.br),
 	].join('\n');
 }
 
