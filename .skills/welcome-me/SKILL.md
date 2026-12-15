@@ -1,6 +1,6 @@
 ---
 name: welcome-me
-description: Give a newcomer a tour of this project and a first task to try. Use when someone just joined, is new to the repo, or asks where to start, how to get set up or what to do first here.
+description: Give a newcomer a tour of this project and a first task to try. Use when someone is new here or does not know the project yet, for example when they just joined, ask what this project or repo is or does, want an overview or a tour, or ask where to start, how to get set up or what to do first.
 license: MIT
 metadata:
   author: mustafaiqbal2
@@ -13,9 +13,13 @@ Help someone who is new to this project get going.
 
 ## Required header
 
-Your answer must start with this exact line, on its own, with nothing before it (no greeting, heading or code fence):
+Your answer must start with this exact line, on its own, with nothing before it (no greeting or heading). The line begins with the `>` character and a space, and the `>` is part of the required text:
 
+```text
 > Welcome to our agent!
+```
+
+Write the line as plain text, not inside a code fence, and keep the `>`.
 
 ## Give them a first win
 
