@@ -4,7 +4,7 @@
 
 import chalk from 'chalk';
 import type {Marked, Tokens} from 'marked';
-import {hex, unicode} from './theme.js';
+import {hex, sym, unicode} from './theme.js';
 
 type Libraries = {
 	Marked: typeof Marked;
@@ -142,7 +142,7 @@ function polish(text: string): string {
 			return line.replace(
 				/^(\s*)(?:\x1b\[0m)?(\*|\d+\.)(\s)/,
 				(_, indent: string, mark: string, space: string) =>
-					`${indent}${accent(mark === '*' ? (unicode ? '•' : '*') : mark)}${space}`,
+					`${indent}${accent(mark === '*' ? sym.bullet : mark)}${space}`,
 			);
 		})
 		.join('\n');

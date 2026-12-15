@@ -37,6 +37,7 @@ export const unicode = figures.tick === mainSymbols.tick;
 
 export const sym = {
 	pointer: unicode ? '❯' : '>',
+	bullet: unicode ? '•' : '*',
 	on: unicode ? '●' : '+',
 	off: unicode ? '○' : '-',
 	tick: unicode ? '✓' : figures.tick,

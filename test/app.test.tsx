@@ -9,6 +9,7 @@ import {Editor, layout} from '../src/app/editor.js';
 import {explain} from '../src/errors.js';
 import {preloadMarkdown, renderMarkdown, splitStable} from '../src/markdown.js';
 import {discoverSkills, skillCatalog} from '../src/skills.js';
+import {sym} from '../src/theme.js';
 import {fakeClaude, read, reply} from './helpers.js';
 
 const strip = (text = '') => text.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '');
@@ -137,7 +138,7 @@ describe('markdown', () => {
 			),
 		);
 		expect(out.split('\n')[0]).toBe('> Welcome to our agent!');
-		expect(out).toContain('• Run npm test');
+		expect(out).toContain(`${sym.bullet} Run npm test`);
 	});
 
 	it('prints finished paragraphs while the rest streams, but never splits a code block', () => {

@@ -2,6 +2,7 @@ import chalk from 'chalk';
 import {afterEach, describe, expect, it} from 'vitest';
 import {discoverSkills} from '../src/skills.js';
 import {preloadMarkdown} from '../src/markdown.js';
+import {sym} from '../src/theme.js';
 import {skillLine, styleAnswer} from '../src/ui.js';
 
 const ANSWER = [
@@ -39,10 +40,13 @@ describe('styleAnswer', () => {
 		const lines = strip(styleAnswer(ANSWER)).split('\n');
 		expect(lines[0]).toBe('> Welcome to our agent!');
 		expect(lines).toContain('Start here');
-		expect(lines).toContain('  • Run npm install, then npm test.');
-		expect(lines.some(line => line.startsWith('  • See the docs'))).toBe(
-			true,
+		// The bullet is • where the terminal shows Unicode, * elsewhere (Windows CI).
+		expect(lines).toContain(
+			`  ${sym.bullet} Run npm install, then npm test.`,
 		);
+		expect(
+			lines.some(line => line.startsWith(`  ${sym.bullet} See the docs`)),
+		).toBe(true);
 		expect(lines.join('\n')).not.toMatch(/\*\*|`|##/);
 	});
 
